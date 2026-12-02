@@ -109,6 +109,9 @@ pub(crate) struct Surface {
     pub window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
+    /// frames in a row without a texture (reported once per streak: a window that never
+    /// gets a frame is never shown on Wayland, so a silent retry looks like a vanished window)
+    misses: std::cell::Cell<u32>,
 }
 
 impl Surface {
@@ -142,7 +145,7 @@ impl Surface {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&gpu.device, &config);
-        Ok(Self { window, surface, config })
+        Ok(Self { window, surface, config, misses: std::cell::Cell::new(0) })
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -159,7 +162,23 @@ impl Surface {
     /// The frame to draw into; None when there is none right now (the surface
     /// was lost and is configured again, or the window is occluded).
     pub fn acquire(&self, device: &wgpu::Device) -> Option<wgpu::SurfaceTexture> {
-        match self.surface.get_current_texture() {
+        let current = self.surface.get_current_texture();
+        if let wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_) = current {
+            self.misses.set(0);
+        } else if !matches!(current, wgpu::CurrentSurfaceTexture::Occluded) {
+            let n = self.misses.get() + 1;
+            self.misses.set(n);
+            if n == 1 || n == 100 {
+                let kind = match &current {
+                    wgpu::CurrentSurfaceTexture::Timeout => "timeout",
+                    wgpu::CurrentSurfaceTexture::Outdated => "outdated",
+                    wgpu::CurrentSurfaceTexture::Lost => "lost",
+                    _ => "validation error (e.g. out of GPU memory)",
+                };
+                eprintln!("llandau: no window frame ({kind}), {n} in a row; retrying");
+            }
+        }
+        match current {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(device, &self.config);
