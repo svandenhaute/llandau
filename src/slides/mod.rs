@@ -222,8 +222,16 @@ impl Slides {
 
     /// A profiler trace: boxes (n, 7) of start and duration (µs from the trace's start), row
     /// (0 at the top) and RGBA, and their labels (names; "": none), in `rows` rows, lasting
-    /// `duration` µs. Returns its id.
-    fn add_trace(&mut self, boxes: PyReadonlyArray2<f32>, names: Vec<String>, rows: f32, duration: f32) -> PyResult<usize> {
+    /// `duration` µs; `groups`: (label, first row, end row) of its processes. Returns its id.
+    #[pyo3(signature = (boxes, names, rows, duration, groups = Vec::new()))]
+    fn add_trace(
+        &mut self,
+        boxes: PyReadonlyArray2<f32>,
+        names: Vec<String>,
+        rows: f32,
+        duration: f32,
+        groups: Vec<(String, f32, f32)>,
+    ) -> PyResult<usize> {
         if boxes.shape()[1] != 7 || boxes.shape()[0] == 0 || names.len() != boxes.shape()[0] {
             return Err(value_error("boxes: (n > 0, 7): start, duration, row, RGBA; a name per box"));
         }
@@ -233,19 +241,32 @@ impl Slides {
             .into_iter()
             .map(|b| TraceBox { start: b[0], duration: b[1], row: b[2], color: [b[3], b[4], b[5], b[6]] })
             .collect();
-        self.timeline.traces.push(Trace { boxes, names, rows, duration });
+        self.timeline.traces.push(Trace { boxes, names, groups, rows, duration });
         Ok(self.timeline.traces.len() - 1)
     }
 
     /// Trace `trace` drawn over `rect` (center, width, height in frame units) from `start`
-    /// until `end`, its labels at most `text_size` frame units high. In the player the wheel
-    /// zooms its time axis, a drag pans it, and the box under the cursor shows its name and duration.
-    fn add_trace_span(&mut self, trace: usize, rect: (f32, f32, f32, f32), start: f64, end: f64, text_size: f32) -> PyResult<()> {
+    /// until `end`, its labels at most `text_size` frame units high, its processes' labels in
+    /// `text_color` (RGBA) in a `gutter` that wide left of `rect`. In the player the wheel zooms
+    /// its time axis, a drag pans it, and the box under the cursor shows its name and duration.
+    #[pyo3(signature = (trace, rect, start, end, text_size, gutter = 0.0, text_color = (0.0, 0.0, 0.0, 1.0)))]
+    #[allow(clippy::too_many_arguments)]
+    fn add_trace_span(
+        &mut self,
+        trace: usize,
+        rect: (f32, f32, f32, f32),
+        start: f64,
+        end: f64,
+        text_size: f32,
+        gutter: f32,
+        text_color: (f32, f32, f32, f32),
+    ) -> PyResult<()> {
         if trace >= self.timeline.traces.len() {
             return Err(value_error(format!("no trace {trace}")));
         }
         let rect = [rect.0, rect.1, rect.2, rect.3];
-        self.timeline.trace_spans.push(TraceSpan { trace, rect, span: [start, end], text_size });
+        let text_color = [text_color.0, text_color.1, text_color.2, text_color.3];
+        self.timeline.trace_spans.push(TraceSpan { trace, rect, span: [start, end], text_size, gutter, text_color });
         Ok(())
     }
 

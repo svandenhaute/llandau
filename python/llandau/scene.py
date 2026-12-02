@@ -126,6 +126,7 @@ class _Builder:
         self.pending_lives = []
         # profiler traces: one per file; spans waiting for their step's end
         self.traces = {}
+        self.trace_gutters = {}  # whether a trace's processes are labeled
         self.pending_traces = []
 
     # --- geometry ---------------------------------------------------------------------
@@ -314,13 +315,13 @@ class _Builder:
         for viewer, rect, start, enter, camera, opens, play, playing, frame, round_ in self.pending_lives:
             self.slides.add_live(viewer, rect, start, t, enter, camera, opens, play, playing, frame, round_)
         self.pending_lives = []
-        for trace, region, start, text_size in self.pending_traces:
-            self.slides.add_trace_span(trace, region, start, t, text_size)
+        for trace, region, start, text_size, gutter, color in self.pending_traces:
+            self.slides.add_trace_span(trace, region, start, t, text_size, gutter, color)
         self.pending_traces = []
 
-    def trace(self, scene, path, region, text_size: float):
+    def trace(self, scene, path, region, text_size: float, color):
         """Show the profiler trace in file `path` over `region` until the next mark, its labels
-        at most `text_size` frame units high."""
+        at most `text_size` frame units high; its processes' labels (`color`) in a gutter on the left."""
         from . import trace
         from .theme import FONT
         if not self.traces and (font := trace.font_file(FONT)):
@@ -328,9 +329,12 @@ class _Builder:
         key = str(Path(path).resolve())
         if key not in self.traces:
             t = trace.load(path)
-            self.traces[key] = self.slides.add_trace(t["boxes"], t["names"], t["rows"], t["duration"])
-        rect = ((region.x0 + region.x1) / 2, (region.y0 + region.y1) / 2, region.width, region.height)
-        self.pending_traces.append((self.traces[key], rect, scene.time, text_size))
+            self.traces[key] = self.slides.add_trace(t["boxes"], t["names"], t["rows"], t["duration"], t["groups"])
+            self.trace_gutters[key] = bool(t["groups"])
+        # the boxes right of the gutter, when there are processes to label
+        gutter = 1.6 * text_size if self.trace_gutters[key] else 0.0
+        rect = ((region.x0 + gutter + region.x1) / 2, (region.y0 + region.y1) / 2, region.width - gutter, region.height)
+        self.pending_traces.append((self.traces[key], rect, scene.time, text_size, gutter, tuple(color)))
 
     def live(self, scene, name: str, theme: str, region, view: dict, opens=None, state: dict | None = None,
              play: list | None = None, round_: bool = False):

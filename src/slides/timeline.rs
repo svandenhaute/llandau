@@ -164,11 +164,12 @@ pub struct TraceBox {
     pub color: [f32; 4],
 }
 
-/// A profiler trace: its boxes and their names (empty: no label), how many rows they
-/// take and how long it lasts (µs).
+/// A profiler trace: its boxes and their names (empty: no label), its processes' labels
+/// and rows (first, end), how many rows they take and how long it lasts (µs).
 pub struct Trace {
     pub boxes: Vec<TraceBox>,
     pub names: Vec<String>,
+    pub groups: Vec<(String, f32, f32)>,
     pub rows: f32,
     pub duration: f32,
 }
@@ -195,13 +196,16 @@ impl Trace {
 }
 
 /// Trace `trace` over `rect` (center, width, height in frame units) during `span`,
-/// over the slide (under live views), its labels at most `text_size` (frame units) high.
+/// over the slide (under live views), its labels at most `text_size` (frame units) high;
+/// its processes' labels in `text_color` in a `gutter` that wide left of `rect`.
 #[derive(Clone, Copy, Debug)]
 pub struct TraceSpan {
     pub trace: usize,
     pub rect: [f32; 4],
     pub span: [f64; 2],
     pub text_size: f32,
+    pub gutter: f32,
+    pub text_color: [f32; 4],
 }
 
 /// One step of the presentation: it ends at `time`, where the player pauses.
@@ -414,7 +418,7 @@ mod tests {
 
     #[test]
     fn a_trace_zooms_around_the_cursor_and_stays_within_itself() {
-        let trace = Trace { boxes: vec![], names: vec![], rows: 1.0, duration: 1000.0 };
+        let trace = Trace { boxes: vec![], names: vec![], groups: vec![], rows: 1.0, duration: 1000.0 };
         let window = trace.zoom([0.0, 1000.0], 0.25, 4.0);
         assert_eq!(window, [187.5, 437.5]); // 250 µs stays a quarter in
         assert_eq!(trace.zoom(window, 0.5, 0.01), [0.0, 1000.0]); // out: no more than the whole

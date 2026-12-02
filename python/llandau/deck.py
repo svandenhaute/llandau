@@ -17,7 +17,7 @@ import builtins
 import numpy as np
 
 from .animation import AddTextLetterByLetter, Write, LaggedStart
-from .mobject import Group, DL, DR, ImageMobject, config
+from .mobject import Color, Group, DL, DR, ImageMobject, config
 from .scene import MIN_STEP, Scene
 
 from .theme import DARK, use
@@ -145,7 +145,8 @@ class Deck(Scene):
         after a reveal/step this only marks the upcoming step."""
         Scene.next_slide(self)
         # labels as large as the theme's label text at most (Typst's pt: 1/72 frame unit)
-        self._builder.trace(self, path, region if region is not None else R.body, self.theme.label * TYPST_SCALE)
+        region = region if region is not None else R.body
+        self._builder.trace(self, path, region, self.theme.label * TYPST_SCALE, Color(self.theme.fg).to_rgba())
 
     def title(self, s: str, anim=None, pause: bool = False, **kwargs):
         """Slide title in the title band. By default added without ending the step."""

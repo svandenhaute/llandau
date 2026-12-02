@@ -1,5 +1,6 @@
 //! Text over profiler traces: each box's name, cut to the box's width (with an
-//! ellipsis), and in the player a tooltip with the full name and duration of the
+//! ellipsis), its processes' names in a gutter on the left (turned to read upwards),
+//! and in the player a tooltip with the full name and duration of the
 //! box under the cursor. Laid out and drawn with egui (the live views' overlays
 //! use it too) over the finished slide, at the target's resolution, so it is
 //! re-cut as the trace zooms and shows in exports.
@@ -7,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use egui::{Color32, FontId, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
 use super::timeline::Timeline;
 use super::zoom::Zoom;
@@ -85,6 +86,21 @@ impl Labels {
                 let per_unit = region.width() / w; // pixels per frame unit
                 let row = h / trace.rows.max(1.0);
                 let text = (span.text_size.min(FILL * 0.85 * row) * per_unit).max(0.0);
+                // each process's label, centered on its lanes, in the gutter's middle
+                let [r, g, b, a] = span.text_color.map(|c| (c * 255.0).round() as u8);
+                let ink = Color32::from_rgba_unmultiplied(r, g, b, a);
+                for (name, first, end) in &trace.groups {
+                    let (high, low) = (pixel(left - span.gutter / 2.0, top - first * row), pixel(left, top - (end - 0.15) * row));
+                    // smaller (down to 60%) rather than cut, for a group of few lanes
+                    let (size, room) = (span.text_size * per_unit, low.y - high.y);
+                    let width = painter.layout_no_wrap(name.clone(), FontId::proportional(size), ink).size().x;
+                    let font = FontId::proportional(size * (0.95 * room / width).clamp(0.6, 1.0));
+                    if let Some(galley) = fit(&painter, name, font, ink, room) {
+                        let center = pos2(high.x, (high.y + low.y) / 2.0);
+                        let shape = egui::epaint::TextShape::new(center - galley.size() / 2.0, galley, ink);
+                        painter.add(shape.with_angle_and_anchor(-std::f32::consts::FRAC_PI_2, Align2::CENTER_CENTER));
+                    }
+                }
                 let scale = w / (t1 - t0);
                 for (b, name) in trace.boxes.iter().zip(&trace.names) {
                     if name.is_empty() || b.start > t1 || b.start + b.duration < t0 {
@@ -119,11 +135,18 @@ fn luminance(c: [f32; 4]) -> f32 {
     0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
 }
 
-/// `name` centered vertically at the left of `rect`, cut to fit with an ellipsis; nothing
-/// when not even one letter and the ellipsis fit.
+/// `name` centered vertically at the left of `rect`, cut to fit with an ellipsis.
 fn label(painter: &egui::Painter, rect: Rect, name: &str, font: FontId, color: Color32) {
     let margin = 0.25 * font.size;
-    let room = rect.width() - 2.0 * margin;
+    if let Some(galley) = fit(painter, name, font, color, rect.width() - 2.0 * margin) {
+        let pos = pos2(rect.left() + margin, rect.center().y - galley.size().y / 2.0);
+        painter.galley(pos, galley, color);
+    }
+}
+
+/// `name` laid out no wider than `room`, cut with an ellipsis if need be; None when not even
+/// one letter and the ellipsis fit.
+fn fit(painter: &egui::Painter, name: &str, font: FontId, color: Color32, room: f32) -> Option<Arc<egui::Galley>> {
     let layout = |s: String| painter.layout_no_wrap(s, font.clone(), color);
     let mut galley = layout(name.to_string());
     if galley.size().x > room {
@@ -132,7 +155,7 @@ fn label(painter: &egui::Painter, rect: Rect, name: &str, font: FontId, color: C
         let mut n = ((chars.len() as f32 * room / galley.size().x) as usize).min(chars.len() - 1);
         loop {
             if n == 0 {
-                return;
+                return None;
             }
             galley = layout(chars[..n].iter().collect::<String>() + "…");
             if galley.size().x <= room {
@@ -141,8 +164,7 @@ fn label(painter: &egui::Painter, rect: Rect, name: &str, font: FontId, color: C
             n -= 1;
         }
     }
-    let pos = pos2(rect.left() + margin, rect.center().y - galley.size().y / 2.0);
-    painter.galley(pos, galley, color);
+    Some(galley)
 }
 
 /// A box's full name and duration by the cursor, kept on the screen; black in either theme

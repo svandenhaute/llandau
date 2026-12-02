@@ -53,6 +53,9 @@ def font_file(family: str) -> str | None:
     return path if family in families.split(",") and Path(path).is_file() else None
 # empty rows between lanes
 LANE_GAP = 0.5
+# event categories that tell a GPU's process from the host's
+GPU_EVENTS = {"kernel", "gpu_memcpy", "gpu_memset", "gpu_user_annotation"}
+CPU_EVENTS = {"cpu_op", "cuda_runtime", "cuda_driver", "python_function", "user_annotation"}
 
 
 def _rank(sort: dict, key: tuple) -> tuple:
@@ -64,12 +67,15 @@ def _rank(sort: dict, key: tuple) -> tuple:
 def load(path) -> dict:
     """The trace's boxes as the deck draws them: {"boxes": (n, 7) float32 of start and duration
     (µs from the first event), row, RGBA; "rows": rows in all; "duration": µs; "lanes": (name, first
-    row, rows) per lane; "events": the number of complete events; "names": each box's label}. The
-    first boxes are the lanes' backgrounds, one per row (no label)."""
+    row, rows) per lane; "events": the number of complete events; "names": each box's label;
+    "groups": (label, first row, end row) per process with a label: "main proc" for the host's,
+    "GPU" for a GPU's ("GPU 0", "GPU 1", ... with several)}. The first boxes are the lanes'
+    backgrounds, one per row (no label)."""
     data = json.loads(Path(path).read_text())
     events = data["traceEvents"] if isinstance(data, dict) else data
-    names, sort = {}, {}
+    names, sort, process_labels = {}, {}, {}
     lanes: dict[tuple, list] = {}
+    categories: dict = {}  # pid -> the categories of its events
     for e in events:
         ph = e.get("ph")
         if ph == "M":
@@ -78,15 +84,18 @@ def load(path) -> dict:
                 names[key] = e.get("args", {}).get("name", "")
             elif e["name"] in ("process_sort_index", "thread_sort_index"):
                 sort[key] = e.get("args", {}).get("sort_index")
+            elif e["name"] == "process_labels":
+                process_labels[e.get("pid")] = str(e.get("args", {}).get("labels", ""))
         elif ph == "X":
             lanes.setdefault((e.get("pid"), e.get("tid")), []).append(
                 (float(e["ts"]), float(e.get("dur", 0.0)), e.get("name", "")))
+            categories.setdefault(e.get("pid"), set()).add(e.get("cat"))
     if not lanes:
         raise ValueError(f"{path}: no complete events")
     t0 = min(ts for lane in lanes.values() for ts, _, _ in lane)
     t1 = max(ts + dur for lane in lanes.values() for ts, dur, _ in lane)
 
-    rows, backgrounds, boxes, labels, summary = 0.0, [], [], [], []
+    rows, backgrounds, boxes, labels, summary, groups = 0.0, [], [], [], [], {}
     colors = palette()
     for key in sorted(lanes, key=lambda k: (_rank(sort, k[:1]), _rank(sort, k))):
         # depth: how many boxes still open contain this one (longest first at equal starts)
@@ -102,7 +111,17 @@ def load(path) -> dict:
         for start, dur, d, name in placed:
             boxes.append((start, dur, rows + d, *colors[zlib.crc32(name.encode()) % len(colors)], 1.0))
             labels.append(name)
+        pid = key[0]
+        groups[pid] = (groups.get(pid, (rows,))[0], rows + depth)
         rows += depth + LANE_GAP
+    gpus = [pid for pid in groups if categories[pid] & GPU_EVENTS]
+
+    def group_label(pid):
+        if pid in gpus:
+            return "GPU" if len(gpus) == 1 else process_labels.get(pid, f"GPU {gpus.index(pid)}")
+        return "main proc" if categories[pid] & CPU_EVENTS else ""
+    labeled = [(group_label(pid), *span) for pid, span in groups.items()]
     return {"boxes": np.array(backgrounds + boxes, np.float32), "names": [""] * len(backgrounds) + labels,
             "rows": rows - LANE_GAP, "duration": t1 - t0, "lanes": summary,
-            "events": sum(len(v) for v in lanes.values())}
+            "events": sum(len(v) for v in lanes.values()),
+            "groups": [group for group in labeled if group[0]]}

@@ -12,22 +12,22 @@ EVENTS = [
     {"ph": "M", "name": "process_sort_index", "pid": 0, "tid": 0, "args": {"sort_index": 5}},  # the GPU after the CPU
     {"ph": "M", "name": "thread_name", "pid": 0, "tid": 7, "args": {"name": "stream 7"}},
     # CPU: a step holding an op holding a launch, then a second op
-    {"ph": "X", "name": "step", "pid": 1, "tid": 1, "ts": 1000.0, "dur": 100.0},
-    {"ph": "X", "name": "op", "pid": 1, "tid": 1, "ts": 1010.0, "dur": 30.0},
-    {"ph": "X", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 1020.0, "dur": 5.0},
-    {"ph": "X", "name": "op", "pid": 1, "tid": 1, "ts": 1040.0, "dur": 20.0},
+    {"ph": "X", "cat": "user_annotation", "name": "step", "pid": 1, "tid": 1, "ts": 1000.0, "dur": 100.0},
+    {"ph": "X", "cat": "cpu_op", "name": "op", "pid": 1, "tid": 1, "ts": 1010.0, "dur": 30.0},
+    {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 1020.0, "dur": 5.0},
+    {"ph": "X", "cat": "cpu_op", "name": "op", "pid": 1, "tid": 1, "ts": 1040.0, "dur": 20.0},
     # GPU: two kernels one after the other
-    {"ph": "X", "name": "kernel", "pid": 0, "tid": 7, "ts": 1030.0, "dur": 10.0},
-    {"ph": "X", "name": "kernel", "pid": 0, "tid": 7, "ts": 1040.0, "dur": 80.0},
+    {"ph": "X", "cat": "kernel", "name": "kernel", "pid": 0, "tid": 7, "ts": 1030.0, "dur": 10.0},
+    {"ph": "X", "cat": "kernel", "name": "kernel", "pid": 0, "tid": 7, "ts": 1040.0, "dur": 80.0},
     # ignored
     {"ph": "s", "id": 1, "pid": 1, "tid": 1, "ts": 1020.0, "name": "ac2g"},
     {"ph": "i", "s": "g", "name": "mark", "pid": 1, "tid": 1, "ts": 1000.0},
 ]
 
 
-def write(tmp_path):
+def write(tmp_path, events=EVENTS):
     path = tmp_path / "trace.json"
-    path.write_text(json.dumps({"traceEvents": EVENTS}))
+    path.write_text(json.dumps({"traceEvents": events}))
     return path
 
 
@@ -47,6 +47,20 @@ def test_lanes_and_nesting(tmp_path):
     # the same name, the same color
     kernels = boxes[boxes[:, 2] == 3.5]
     assert (kernels[0, 3:] == kernels[1, 3:]).all()
+
+
+def test_processes_are_labeled(tmp_path):
+    # the host's process and the GPU's, each over its lanes; the profiler's own span lane: no label
+    spans = {"ph": "X", "cat": "Trace", "name": "PyTorch Profiler (0)", "pid": "Spans", "tid": "PyTorch Profiler",
+             "ts": 1000.0, "dur": 120.0}
+    assert load(write(tmp_path, EVENTS + [spans]))["groups"] == [("main proc", 0.0, 3.0), ("GPU", 3.5, 4.5)]
+    # no GPU: the host's still labeled
+    cpu = [e for e in EVENTS if e.get("cat") != "kernel"]
+    assert load(write(tmp_path, cpu))["groups"] == [("main proc", 0.0, 3.0)]
+    # several GPUs: numbered
+    second = {"ph": "X", "cat": "kernel", "name": "kernel", "pid": 2, "tid": 7, "ts": 1030.0, "dur": 10.0}
+    groups = load(write(tmp_path, EVENTS + [second]))["groups"]
+    assert [g[0] for g in groups] == ["main proc", "GPU 0", "GPU 1"]
 
 
 def test_trace_spans_its_step_and_is_drawn(tmp_path):
