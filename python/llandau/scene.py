@@ -329,7 +329,8 @@ class _Builder:
         key = str(Path(path).resolve())
         if key not in self.traces:
             t = trace.load(path)
-            self.traces[key] = self.slides.add_trace(t["boxes"], t["names"], t["rows"], t["duration"], t["groups"])
+            self.traces[key] = self.slides.add_trace(t["boxes"], t["names"], t["rows"], t["duration"], t["groups"],
+                                                     t["correlations"], t["launches"])
             self.trace_gutters[key] = bool(t["groups"])
         # the boxes right of the gutter, when there are processes to label
         gutter = 1.6 * text_size if self.trace_gutters[key] else 0.0

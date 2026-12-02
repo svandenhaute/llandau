@@ -56,6 +56,8 @@ LANE_GAP = 0.5
 # event categories that tell a GPU's process from the host's
 GPU_EVENTS = {"kernel", "gpu_memcpy", "gpu_memset", "gpu_user_annotation"}
 CPU_EVENTS = {"cpu_op", "cuda_runtime", "cuda_driver", "python_function", "user_annotation"}
+# the host's calls that launch work on a GPU (cudaLaunchKernel, cudaGraphLaunch, cudaMemcpyAsync, ...)
+LAUNCHES = {"cuda_runtime", "cuda_driver"}
 
 
 def _rank(sort: dict, key: tuple) -> tuple:
@@ -69,8 +71,10 @@ def load(path) -> dict:
     (µs from the first event), row, RGBA; "rows": rows in all; "duration": µs; "lanes": (name, first
     row, rows) per lane; "events": the number of complete events; "names": each box's label;
     "groups": (label, first row, end row) per process with a label: "main proc" for the host's,
-    "GPU" for a GPU's ("GPU 0", "GPU 1", ... with several)}. The first boxes are the lanes'
-    backgrounds, one per row (no label)."""
+    "GPU" for a GPU's ("GPU 0", "GPU 1", ... with several); "correlations": per box, the
+    correlation id joining a launch on the host to the GPU work it launched (-1: none, or no
+    counterpart); "launches": per box, whether it is such a launch}. The first boxes are the
+    lanes' backgrounds, one per row (no label, no correlation)."""
     data = json.loads(Path(path).read_text())
     events = data["traceEvents"] if isinstance(data, dict) else data
     names, sort, process_labels = {}, {}, {}
@@ -87,23 +91,31 @@ def load(path) -> dict:
             elif e["name"] == "process_labels":
                 process_labels[e.get("pid")] = str(e.get("args", {}).get("labels", ""))
         elif ph == "X":
+            correlation = e.get("args", {}).get("correlation", -1)
             lanes.setdefault((e.get("pid"), e.get("tid")), []).append(
-                (float(e["ts"]), float(e.get("dur", 0.0)), e.get("name", "")))
+                (float(e["ts"]), float(e.get("dur", 0.0)), e.get("name", ""), correlation, e.get("cat") in LAUNCHES))
             categories.setdefault(e.get("pid"), set()).add(e.get("cat"))
     if not lanes:
         raise ValueError(f"{path}: no complete events")
-    t0 = min(ts for lane in lanes.values() for ts, _, _ in lane)
-    t1 = max(ts + dur for lane in lanes.values() for ts, dur, _ in lane)
+    t0 = min(e[0] for lane in lanes.values() for e in lane)
+    t1 = max(e[0] + e[1] for lane in lanes.values() for e in lane)
+    # correlations with both ends: a launch and what it launched
+    ends = {}
+    for lane in lanes.values():
+        for *_, correlation, launch in lane:
+            ends.setdefault(correlation, set()).add(launch)
+    joined = {c for c, sides in ends.items() if c != -1 and len(sides) == 2}
 
-    rows, backgrounds, boxes, labels, summary, groups = 0.0, [], [], [], [], {}
+    rows, backgrounds, boxes, labels, summary, groups, links = 0.0, [], [], [], [], {}, []
     colors = palette()
     for key in sorted(lanes, key=lambda k: (_rank(sort, k[:1]), _rank(sort, k))):
         # depth: how many boxes still open contain this one (longest first at equal starts)
         stack, placed = [], []
-        for ts, dur, name in sorted(lanes[key], key=lambda e: (e[0], -e[1])):
+        for ts, dur, name, correlation, launch in sorted(lanes[key], key=lambda e: (e[0], -e[1])):
             while stack and stack[-1] <= ts:
                 stack.pop()
             placed.append((ts - t0, dur, len(stack), name))
+            links.append((correlation if correlation in joined else -1, launch))
             stack.append(ts + dur)
         depth = 1 + max(d for _, _, d, _ in placed)
         summary.append((f"{names.get((key[0],), key[0])} / {names.get(key, key[1])}", rows, depth))
@@ -124,4 +136,6 @@ def load(path) -> dict:
     return {"boxes": np.array(backgrounds + boxes, np.float32), "names": [""] * len(backgrounds) + labels,
             "rows": rows - LANE_GAP, "duration": t1 - t0, "lanes": summary,
             "events": sum(len(v) for v in lanes.values()),
-            "groups": [group for group in labeled if group[0]]}
+            "groups": [group for group in labeled if group[0]],
+            "correlations": [-1] * len(backgrounds) + [c for c, _ in links],
+            "launches": [False] * len(backgrounds) + [launch for _, launch in links]}

@@ -138,6 +138,8 @@ pub struct Painter {
     /// the traces' labels, and the cursor (pixels) whose box gets a tooltip
     pub labels: Labels,
     pub hover: Option<(f64, f64)>,
+    /// the clicked box (trace, box index): its launch arrows are drawn
+    pub selected: Option<(usize, usize)>,
     targets: Option<Targets>,
     /// tessellations of unchanged shapes, by shape id, at `cache_tolerance`
     cache: HashMap<usize, Mesh>,
@@ -318,6 +320,7 @@ impl Painter {
             trace_windows: Vec::new(),
             labels: Labels::default(),
             hover: None,
+            selected: None,
             targets: None,
             cache: HashMap::new(),
             cache_tolerance: 0.0,
@@ -681,7 +684,7 @@ impl Painter {
             pass.draw(0..3, 0..1);
         }
         queue.submit([encoder.finish()]);
-        self.labels.draw(device, queue, timeline, &self.trace_windows, time, target, format, size, zoom, self.hover);
+        self.labels.draw(device, queue, timeline, &self.trace_windows, time, target, format, size, zoom, self.hover, self.selected);
     }
 }
 

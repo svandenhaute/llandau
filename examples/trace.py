@@ -1,5 +1,6 @@
 """Profiler traces on slides: torch.profiler's export_chrome_trace files, zoomable while presenting
-(the wheel zooms the time axis around the cursor, a drag pans it).
+(the wheel zooms the time axis around the cursor, a drag pans it, hovering a box shows its
+duration, and clicking a launch draws arrows to the GPU work it launched).
 
     llandau play examples/trace.py          # from the folder that holds traces/
 """
@@ -24,4 +25,12 @@ class Prefill(Deck):
         self.trace(f"{TRACES}/eager_1pass/prefill.json")
 
 
-SLIDES = order(Decode, Prefill)
+class Graphs(Deck):
+    theme = LIGHT
+
+    def construct(self):
+        self.title("decode with CUDA graphs: one launch, many kernels")
+        self.trace(f"{TRACES}/reduce-overhead_1pass/decode.json")
+
+
+SLIDES = order(Decode, Prefill, Graphs)

@@ -222,8 +222,11 @@ impl Slides {
 
     /// A profiler trace: boxes (n, 7) of start and duration (µs from the trace's start), row
     /// (0 at the top) and RGBA, and their labels (names; "": none), in `rows` rows, lasting
-    /// `duration` µs; `groups`: (label, first row, end row) of its processes. Returns its id.
-    #[pyo3(signature = (boxes, names, rows, duration, groups = Vec::new()))]
+    /// `duration` µs; `groups`: (label, first row, end row) of its processes; `correlations`
+    /// and `launches`: per box, the id joining a launch to what it launched (-1: none) and
+    /// whether it is the launch. Returns its id.
+    #[pyo3(signature = (boxes, names, rows, duration, groups = Vec::new(), correlations = Vec::new(), launches = Vec::new()))]
+    #[allow(clippy::too_many_arguments)]
     fn add_trace(
         &mut self,
         boxes: PyReadonlyArray2<f32>,
@@ -231,7 +234,15 @@ impl Slides {
         rows: f32,
         duration: f32,
         groups: Vec<(String, f32, f32)>,
+        correlations: Vec<i64>,
+        launches: Vec<bool>,
     ) -> PyResult<usize> {
+        let n = names.len();
+        let (correlations, launches) =
+            if correlations.is_empty() { (vec![-1; n], vec![false; n]) } else { (correlations, launches) };
+        if correlations.len() != n || launches.len() != n {
+            return Err(value_error("correlations, launches: one per box"));
+        }
         if boxes.shape()[1] != 7 || boxes.shape()[0] == 0 || names.len() != boxes.shape()[0] {
             return Err(value_error("boxes: (n > 0, 7): start, duration, row, RGBA; a name per box"));
         }
@@ -241,7 +252,7 @@ impl Slides {
             .into_iter()
             .map(|b| TraceBox { start: b[0], duration: b[1], row: b[2], color: [b[3], b[4], b[5], b[6]] })
             .collect();
-        self.timeline.traces.push(Trace { boxes, names, groups, rows, duration });
+        self.timeline.traces.push(Trace { boxes, names, groups, correlations, launches, rows, duration });
         Ok(self.timeline.traces.len() - 1)
     }
 
@@ -328,7 +339,8 @@ impl Slides {
         let size = (width.max(1), height.max(1));
         self.gpu()?;
         let (gpu, painter) = self.gpu.as_mut().unwrap();
-        painter.hover = None; // no tooltip in exports
+        painter.hover = None; // no tooltip or launch arrows in exports
+        painter.selected = None;
         let target = Offscreen::ensure(&mut self.offscreen, &gpu.device, size, FORMAT);
         painter.draw(&gpu.device, &gpu.queue, &self.timeline, &self.images, time, target.view(), FORMAT, size, &zoom::Zoom::default());
         let pixels = target.read(gpu);

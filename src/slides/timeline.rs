@@ -170,6 +170,10 @@ pub struct Trace {
     pub boxes: Vec<TraceBox>,
     pub names: Vec<String>,
     pub groups: Vec<(String, f32, f32)>,
+    /// per box: the correlation joining a launch to what it launched (-1: none), and whether
+    /// it is the launch
+    pub correlations: Vec<i64>,
+    pub launches: Vec<bool>,
     pub rows: f32,
     pub duration: f32,
 }
@@ -418,7 +422,7 @@ mod tests {
 
     #[test]
     fn a_trace_zooms_around_the_cursor_and_stays_within_itself() {
-        let trace = Trace { boxes: vec![], names: vec![], groups: vec![], rows: 1.0, duration: 1000.0 };
+        let trace = Trace { boxes: vec![], names: vec![], groups: vec![], correlations: vec![], launches: vec![], rows: 1.0, duration: 1000.0 };
         let window = trace.zoom([0.0, 1000.0], 0.25, 4.0);
         assert_eq!(window, [187.5, 437.5]); // 250 µs stays a quarter in
         assert_eq!(trace.zoom(window, 0.5, 0.01), [0.0, 1000.0]); // out: no more than the whole

@@ -10,7 +10,8 @@
 //! view: that view's camera, as before), Cmd + = - 0 zoom in, out and back to the
 //! whole slide, and a drag on the slide pans it while zoomed. Over a profiler trace, the
 //! wheel (Cmd or not) and a pinch zoom its time axis around the cursor, and a drag or
-//! horizontal scrolling pans it.
+//! horizontal scrolling pans it. A click on a launch (cudaLaunchKernel, ...) draws arrows to
+//! the GPU work it launched, on a GPU box the arrow from its launch; another click clears it.
 
 use std::time::Instant;
 
@@ -23,6 +24,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::window::{Fullscreen, WindowId};
 
+use super::labels::linked_box_at;
 use super::live::Lives;
 use super::paint::{Image, Painter, letterbox};
 use super::timeline::{Mark, Timeline, TraceSpan};
@@ -32,6 +34,8 @@ use crate::window::{self, Surface};
 
 /// Seconds of the timeline per scrolled point (line: 20 points), before acceleration.
 const SCRUB_PER_POINT: f64 = 0.004;
+/// A press and release on a trace this close (pixels) is a click, not a drag.
+const CLICK_SLOP: f64 = 4.0;
 /// A paused step shows the deck this long before its mark.
 const REST_BEFORE_MARK: f64 = 1e-6;
 
@@ -80,8 +84,9 @@ struct App<'a> {
     cursor: (f64, f64),
     /// dragging the zoomed slide: the cursor at the last move
     panning: Option<(f64, f64)>,
-    /// the trace being dragged
+    /// the trace being dragged, and where the press was: released there, it is a click
     trace_drag: Option<usize>,
+    trace_press: (f64, f64),
 }
 
 pub fn play(
@@ -116,6 +121,7 @@ pub fn play(
             cursor: (0.0, 0.0),
             panning: None,
             trace_drag: None,
+            trace_press: (0.0, 0.0),
             driver: std::env::var("LLANDAU_DRIVE").ok().and_then(|path| {
                 let text = std::fs::read_to_string(&path).ok()?;
                 Some(Driver { commands: text.lines().map(String::from).collect(), next: 0, due: Instant::now() })
@@ -129,6 +135,7 @@ pub fn play(
         event_loop.run_app_on_demand(&mut app).map_err(|e| crate::runtime_error(format!("window: {e}")))?;
         app.surface = None;
         app.painter.hover = None;
+        app.painter.selected = None;
         match app.error.take() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -390,6 +397,17 @@ impl App<'_> {
             self.request_redraw();
         } else if let Some(span) = self.trace_under().filter(|_| pressed && !right) {
             self.trace_drag = Some(span.trace); // a drag on a trace pans its time axis
+            self.trace_press = self.cursor;
+        } else if !pressed && !right && self.trace_drag.is_some() {
+            let moved = (self.cursor.0 - self.trace_press.0).abs().max((self.cursor.1 - self.trace_press.1).abs());
+            if moved <= CLICK_SLOP {
+                // a click: the launch arrows of the box clicked, or none (empty space, the same box again)
+                let size = self.size();
+                let painter = &mut *self.painter;
+                let clicked = linked_box_at(self.timeline, &painter.trace_windows, self.time, &self.zoom, size, self.cursor);
+                painter.selected = if clicked == painter.selected { None } else { clicked };
+                self.request_redraw();
+            }
         } else if pressed && !right && self.zoom.scale > 1.0 {
             self.panning = Some(self.cursor); // a drag on the slide pans it
         }
@@ -518,7 +536,7 @@ impl App<'_> {
         let number = |i: usize| words.get(i).and_then(|w| w.parse::<f64>().ok()).unwrap_or(0.0);
         match words.first().copied() {
             Some("move") => self.cursor_moved((number(1), number(2))),
-            Some(b @ ("press" | "release" | "rpress" | "rrelease")) => self.mouse_button(b.ends_with("press"), b.starts_with('r')),
+            Some(b @ ("press" | "release" | "rpress" | "rrelease")) => self.mouse_button(b.ends_with("press"), matches!(b, "rpress" | "rrelease")),
             Some("wheel") => self.wheel(0.0, number(1), false),
             Some("key") => {
                 let key = match words.get(1).copied().unwrap_or("") {

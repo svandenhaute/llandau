@@ -1,7 +1,10 @@
 """Profiler traces: parsing Chrome trace JSON into lanes and nested rows, and drawing them on a slide."""
 import json
+from collections import Counter
+from pathlib import Path
 
 import numpy as np
+import pytest
 
 from llandau import LIGHT, Deck, R, build
 from llandau.trace import LANE_GAP, load
@@ -61,6 +64,32 @@ def test_processes_are_labeled(tmp_path):
     second = {"ph": "X", "cat": "kernel", "name": "kernel", "pid": 2, "tid": 7, "ts": 1030.0, "dur": 10.0}
     groups = load(write(tmp_path, EVENTS + [second]))["groups"]
     assert [g[0] for g in groups] == ["main proc", "GPU 0", "GPU 1"]
+
+
+TRACES = Path("/home/svandenhaute/sandbox/profiling/traces")
+
+
+@pytest.mark.skipif(not TRACES.is_dir(), reason="the profiling traces are not here")
+@pytest.mark.parametrize("mode", ["eager_1pass", "reduce-overhead_1pass"])
+@pytest.mark.parametrize("phase", ["decode", "prefill"])
+def test_launches_join_what_they_launched(mode, phase):
+    path = TRACES / mode / f"{phase}.json"
+    t = load(path)
+    # directly from the JSON: GPU work per correlation, and the host's launches of it
+    events = [e for e in json.loads(path.read_text())["traceEvents"] if e.get("ph") == "X"]
+    gpu = Counter(e["args"]["correlation"] for e in events
+                  if e.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset") and "correlation" in e.get("args", {}))
+    launches = [e for e in events if e.get("cat") == "cuda_runtime" and e.get("args", {}).get("correlation") in gpu]
+    linked = [(c, launch) for c, launch in zip(t["correlations"], t["launches"]) if c >= 0]
+    assert sum(launch for _, launch in linked) == len(launches) > 0
+    assert sum(not launch for _, launch in linked) == sum(gpu[e["args"]["correlation"]] for e in launches)
+    # every linked box has its counterpart
+    sides = {}
+    for c, launch in linked:
+        sides.setdefault(c, set()).add(launch)
+    assert all(s == {True, False} for s in sides.values())
+    if mode.startswith("reduce-overhead"):  # CUDA graphs: one launch, several kernels
+        assert any(gpu[e["args"]["correlation"]] > 1 for e in launches if e["name"] == "cudaGraphLaunch")
 
 
 def test_trace_spans_its_step_and_is_drawn(tmp_path):
