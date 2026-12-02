@@ -22,7 +22,7 @@ from .scene import MIN_STEP, Scene
 
 from .theme import DARK, use
 from .layout import R, Region, place
-from .text import text, title as _title
+from .text import TYPST_SCALE, text, title as _title
 from .cite import cite as _cite
 from .media import layered_svg
 from . import live as _live
@@ -136,6 +136,16 @@ class Deck(Scene):
         place(image, region, fit="fill")
         self.add(image)
         return image
+
+    def trace(self, path, region: Region | None = None):
+        """The next step shows the profiler trace in `path` (Chrome trace JSON, as torch.profiler
+        writes it; see llandau.trace) over region (default R.body): its events as labeled boxes, one
+        lane per thread or CUDA stream. In the player, the wheel zooms its time axis around the
+        cursor, a drag pans it, and hovering a box shows its name and duration. Like live(), right
+        after a reveal/step this only marks the upcoming step."""
+        Scene.next_slide(self)
+        # labels as large as the theme's label text at most (Typst's pt: 1/72 frame unit)
+        self._builder.trace(self, path, region if region is not None else R.body, self.theme.label * TYPST_SCALE)
 
     def title(self, s: str, anim=None, pause: bool = False, **kwargs):
         """Slide title in the title band. By default added without ending the step."""

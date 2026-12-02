@@ -8,7 +8,9 @@
 //! Over a live 3D view, the mouse and some keys go to it (see `live`; ? shows them).
 //! Cmd (Ctrl) + wheel or a pinch zooms the slide around the cursor (over a live
 //! view: that view's camera, as before), Cmd + = - 0 zoom in, out and back to the
-//! whole slide, and a drag on the slide pans it while zoomed.
+//! whole slide, and a drag on the slide pans it while zoomed. Over a profiler trace, the
+//! wheel (Cmd or not) and a pinch zoom its time axis around the cursor, and a drag or
+//! horizontal scrolling pans it.
 
 use std::time::Instant;
 
@@ -22,8 +24,8 @@ use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::window::{Fullscreen, WindowId};
 
 use super::live::Lives;
-use super::paint::{Image, Painter};
-use super::timeline::{Mark, Timeline};
+use super::paint::{Image, Painter, letterbox};
+use super::timeline::{Mark, Timeline, TraceSpan};
 use super::zoom::Zoom;
 use crate::render::{Gpu, Offscreen};
 use crate::window::{self, Surface};
@@ -78,6 +80,8 @@ struct App<'a> {
     cursor: (f64, f64),
     /// dragging the zoomed slide: the cursor at the last move
     panning: Option<(f64, f64)>,
+    /// the trace being dragged
+    trace_drag: Option<usize>,
 }
 
 pub fn play(
@@ -111,6 +115,7 @@ pub fn play(
             zoom: Zoom::default(),
             cursor: (0.0, 0.0),
             panning: None,
+            trace_drag: None,
             driver: std::env::var("LLANDAU_DRIVE").ok().and_then(|path| {
                 let text = std::fs::read_to_string(&path).ok()?;
                 Some(Driver { commands: text.lines().map(String::from).collect(), next: 0, due: Instant::now() })
@@ -123,6 +128,7 @@ pub fn play(
         }
         event_loop.run_app_on_demand(&mut app).map_err(|e| crate::runtime_error(format!("window: {e}")))?;
         app.surface = None;
+        app.painter.hover = None;
         match app.error.take() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -311,6 +317,88 @@ impl App<'_> {
         self.step = self.timeline.marks.iter().position(|m| m.time - REST_BEFORE_MARK >= self.time - 1e-9).unwrap_or(self.last_step());
     }
 
+    /// The trace shown under the cursor (the one being dragged, wherever the cursor is).
+    fn trace_under(&self) -> Option<TraceSpan> {
+        let [x, y] = self.zoom.point_at(self.timeline.frame, self.size(), self.cursor);
+        let mut shown = self.timeline.traces_at(self.time).rev().map(|i| self.timeline.trace_spans[i]);
+        match self.trace_drag {
+            Some(trace) => shown.find(|s| s.trace == trace),
+            None => shown.find(|s| (x - s.rect[0]).abs() <= s.rect[2] / 2.0 && (y - s.rect[1]).abs() <= s.rect[3] / 2.0),
+        }
+    }
+
+    /// Zoom the time axis of the trace under the cursor by `factor` around the cursor, and pan it
+    /// by `pixels` (> 0: the boxes move right). Whether there is one.
+    fn trace_view(&mut self, factor: f32, pixels: f32) -> bool {
+        let Some(span) = self.trace_under() else { return false };
+        let (frame, size) = (self.timeline.frame, self.size());
+        let [cx, _, w, _] = span.rect;
+        let at = ((self.zoom.point_at(frame, size, self.cursor)[0] - cx) / w + 0.5).clamp(0.0, 1.0);
+        let width = w * self.zoom.scale * letterbox(frame, size)[2] / frame[0];
+        let trace = &self.timeline.traces[span.trace];
+        let Some(window) = self.painter.trace_windows.get_mut(span.trace) else { return false };
+        *window = trace.pan(trace.zoom(*window, at, factor), -pixels / width);
+        self.request_redraw();
+        true
+    }
+
+    /// Scrolling by (`x`, `y`) points (`zoom`: with Cmd or Ctrl): a live view's, a trace's
+    /// (zoomed, panned sideways), else the slide's zoom or its time.
+    fn wheel(&mut self, x: f64, y: f64, zoom: bool) {
+        let size = self.size();
+        let factor = (y as f32 * 0.004).exp();
+        if !self.lives.scroll(self.py, self.timeline, self.time, size, y as f32, zoom) && !self.trace_view(factor, x as f32) {
+            if zoom {
+                self.zoom_by(factor);
+            } else {
+                // scrolling down (negative) goes forward in time
+                self.scrub(-y);
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn cursor_moved(&mut self, at: (f64, f64)) {
+        if self.trace_drag.is_some() {
+            let dx = at.0 - self.cursor.0;
+            self.cursor = at;
+            self.trace_view(1.0, dx as f32);
+        } else if let Some(last) = self.panning {
+            let size = self.size();
+            self.zoom.pan(self.timeline.frame, size, at.0 - last.0, at.1 - last.1);
+            self.lives.zoom = self.zoom;
+            self.panning = Some(at);
+            self.cursor = at;
+            self.request_redraw();
+        } else {
+            self.cursor = at;
+            if self.lives.cursor_moved(self.py, self.timeline, self.time, self.size(), at) {
+                self.request_redraw();
+            }
+        }
+        // the box under the cursor gets a tooltip (and the one it leaves loses it)
+        let over = self.trace_under().is_some();
+        if over || self.painter.hover.is_some() {
+            self.request_redraw();
+        }
+        self.painter.hover = over.then_some(at);
+    }
+
+    fn mouse_button(&mut self, pressed: bool, right: bool) {
+        let shift = self.modifiers.shift_key();
+        if self.lives.button(self.py, self.timeline, self.time, self.size(), pressed, right, shift) {
+            self.request_redraw();
+        } else if let Some(span) = self.trace_under().filter(|_| pressed && !right) {
+            self.trace_drag = Some(span.trace); // a drag on a trace pans its time axis
+        } else if pressed && !right && self.zoom.scale > 1.0 {
+            self.panning = Some(self.cursor); // a drag on the slide pans it
+        }
+        if !pressed {
+            self.panning = None;
+            self.trace_drag = None;
+        }
+    }
+
     /// Magnify the slide by `factor` around the cursor.
     fn zoom_by(&mut self, factor: f32) {
         let size = self.size();
@@ -427,22 +515,11 @@ impl App<'_> {
         let command = driver.commands[driver.next].clone();
         driver.next += 1;
         let words: Vec<&str> = command.split_whitespace().collect();
-        let size = self.size();
         let number = |i: usize| words.get(i).and_then(|w| w.parse::<f64>().ok()).unwrap_or(0.0);
         match words.first().copied() {
-            Some("move") => {
-                self.cursor = (number(1), number(2));
-                self.lives.cursor_moved(self.py, self.timeline, self.time, size, self.cursor);
-            }
-            Some(b @ ("press" | "release" | "rpress" | "rrelease")) => {
-                self.lives.button(self.py, self.timeline, self.time, size, b.ends_with("press"), b.starts_with('r'), false);
-            }
-            Some("wheel") => {
-                let points = number(1);
-                if !self.lives.scroll(self.py, self.timeline, self.time, size, points as f32, false) {
-                    self.scrub(-points);
-                }
-            }
+            Some("move") => self.cursor_moved((number(1), number(2))),
+            Some(b @ ("press" | "release" | "rpress" | "rrelease")) => self.mouse_button(b.ends_with("press"), b.starts_with('r')),
+            Some("wheel") => self.wheel(0.0, number(1), false),
             Some("key") => {
                 let key = match words.get(1).copied().unwrap_or("") {
                     "right" => Key::Named(NamedKey::ArrowRight),
@@ -586,58 +663,28 @@ impl ApplicationHandler for App<'_> {
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::KeyboardInput { event, .. } => self.key(event_loop, event),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
-            WindowEvent::CursorMoved { position, .. } => {
-                let at = (position.x, position.y);
-                if let Some(last) = self.panning {
-                    let size = self.size();
-                    self.zoom.pan(self.timeline.frame, size, at.0 - last.0, at.1 - last.1);
-                    self.lives.zoom = self.zoom;
-                    self.panning = Some(at);
-                    self.cursor = at;
+            WindowEvent::CursorMoved { position, .. } => self.cursor_moved((position.x, position.y)),
+            WindowEvent::CursorLeft { .. } => {
+                if self.painter.hover.take().is_some() {
                     self.request_redraw();
-                } else {
-                    self.cursor = at;
-                    if self.lives.cursor_moved(self.py, self.timeline, self.time, self.size(), at) {
-                        self.request_redraw();
-                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let pressed = state == ElementState::Pressed;
-                let right = button == MouseButton::Right;
-                let shift = self.modifiers.shift_key();
-                if self.lives.button(self.py, self.timeline, self.time, self.size(), pressed, right, shift) {
-                    self.request_redraw();
-                } else if pressed && !right && self.zoom.scale > 1.0 {
-                    self.panning = Some(self.cursor); // a drag on the slide pans it
-                }
-                if !pressed {
-                    self.panning = None;
-                }
+                self.mouse_button(state == ElementState::Pressed, button == MouseButton::Right)
             }
             WindowEvent::PinchGesture { delta, .. } => {
                 if self.lives.pinch(self.py, self.timeline, self.time, self.size(), delta) {
                     self.request_redraw();
-                } else {
+                } else if !self.trace_view(1.0 + delta as f32, 0.0) {
                     self.zoom_by(1.0 + delta as f32);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let points = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => 20.0 * y as f64,
-                    MouseScrollDelta::PixelDelta(p) => p.y,
+                let (x, y) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (20.0 * x as f64, 20.0 * y as f64),
+                    MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
                 };
-                let zoom = self.modifiers.control_key() || self.modifiers.super_key();
-                let size = self.size();
-                if !self.lives.scroll(self.py, self.timeline, self.time, size, points as f32, zoom) {
-                    if zoom {
-                        self.zoom_by((points as f32 * 0.004).exp());
-                    } else {
-                        // scrolling down (negative) goes forward in time
-                        self.scrub(-points);
-                    }
-                }
-                self.request_redraw();
+                self.wheel(x, y, self.modifiers.control_key() || self.modifiers.super_key());
             }
             _ => {}
         }

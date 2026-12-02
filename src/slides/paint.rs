@@ -16,7 +16,8 @@ use lyon::tessellation::{
 };
 use wgpu::util::DeviceExt;
 
-use super::timeline::{Cap, Item, Join, Shape, Style, Timeline};
+use super::labels::Labels;
+use super::timeline::{Cap, Item, Join, Shape, Style, Timeline, TraceBox};
 use super::zoom::Zoom;
 use crate::render::GpuBuffer;
 
@@ -70,8 +71,28 @@ enum Command {
     Shapes(std::ops::Range<u32>),
     Image { image: usize, first: u32 },
     Live { viewer: usize, first: u32 },
+    Trace(usize),
     /// shapes drawn into the layer, then the layer blended over the slide as quad `first`
     Layer { shapes: std::ops::Range<u32>, first: u32 },
+}
+
+/// Where a trace's boxes go: its rectangle (left, top, width, height in frame units),
+/// the time window shown in it (µs), its rows, and the narrowest box (frame units: a pixel).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TraceUniform {
+    rect: [f32; 4],
+    window: [f32; 2],
+    rows: f32,
+    min_width: f32,
+}
+
+/// A trace's boxes on the GPU (uploaded once) and its uniform.
+struct TraceGpu {
+    boxes: wgpu::Buffer,
+    count: u32,
+    uniform: wgpu::Buffer,
+    group: wgpu::BindGroup,
 }
 
 struct Targets {
@@ -109,6 +130,14 @@ pub struct Painter {
     pub live_rects: HashMap<usize, [f32; 4]>,
     /// the live view drawn over the other ones (the open one)
     pub live_top: Option<usize>,
+    trace_pipeline: wgpu::RenderPipeline,
+    trace_uniform_layout: wgpu::BindGroupLayout,
+    traces: Vec<TraceGpu>,
+    /// the time window (µs) each trace shows: the whole trace until the player zooms it
+    pub trace_windows: Vec<[f32; 2]>,
+    /// the traces' labels, and the cursor (pixels) whose box gets a tooltip
+    pub labels: Labels,
+    pub hover: Option<(f64, f64)>,
     targets: Option<Targets>,
     /// tessellations of unchanged shapes, by shape id, at `cache_tolerance`
     cache: HashMap<usize, Mesh>,
@@ -190,7 +219,28 @@ impl Painter {
             attribute(1, 8, wgpu::VertexFormat::Float32x2),
             attribute(2, 16, wgpu::VertexFormat::Float32),
         ];
-        let pipeline = |label, layout: &wgpu::PipelineLayout, entry: &str, fragment: &str, stride: usize, attributes: &[wgpu::VertexAttribute]| {
+        // binding 2: group 1's other bindings are the images' in the same shader module
+        let trace_uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("trace"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let trace_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("traces"),
+            bind_group_layouts: &[Some(&uniform_layout), Some(&trace_uniform_layout)],
+            immediate_size: 0,
+        });
+        let trace_attributes = [
+            attribute(0, 0, wgpu::VertexFormat::Float32),
+            attribute(1, 4, wgpu::VertexFormat::Float32),
+            attribute(2, 8, wgpu::VertexFormat::Float32),
+            attribute(3, 12, wgpu::VertexFormat::Float32x4),
+        ];
+        let pipeline = |label, layout: &wgpu::PipelineLayout, entry: &str, fragment: &str, stride: usize, attributes: &[wgpu::VertexAttribute], step_mode| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
@@ -200,7 +250,7 @@ impl Painter {
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: stride as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
+                        step_mode,
                         attributes,
                     })],
                 },
@@ -221,12 +271,23 @@ impl Painter {
                 cache: None,
             })
         };
+        let per_vertex = wgpu::VertexStepMode::Vertex;
         let shape_pipeline =
-            pipeline("shapes", &shape_layout, "shape", "shape", std::mem::size_of::<ShapeVertex>(), &shape_attributes);
+            pipeline("shapes", &shape_layout, "shape", "shape", std::mem::size_of::<ShapeVertex>(), &shape_attributes, per_vertex);
         let image_pipeline =
-            pipeline("images", &textured_layout, "image", "image", std::mem::size_of::<ImageVertex>(), &image_attributes);
+            pipeline("images", &textured_layout, "image", "image", std::mem::size_of::<ImageVertex>(), &image_attributes, per_vertex);
         let layer_pipeline =
-            pipeline("layers", &textured_layout, "image", "layer", std::mem::size_of::<ImageVertex>(), &image_attributes);
+            pipeline("layers", &textured_layout, "image", "layer", std::mem::size_of::<ImageVertex>(), &image_attributes, per_vertex);
+        // one quad per box: its six vertices made in the shader
+        let trace_pipeline = pipeline(
+            "traces",
+            &trace_layout,
+            "trace",
+            "shape",
+            std::mem::size_of::<TraceBox>(),
+            &trace_attributes,
+            wgpu::VertexStepMode::Instance,
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -251,6 +312,12 @@ impl Painter {
             live: HashMap::new(),
             live_rects: HashMap::new(),
             live_top: None,
+            trace_pipeline,
+            trace_uniform_layout,
+            traces: Vec::new(),
+            trace_windows: Vec::new(),
+            labels: Labels::default(),
+            hover: None,
             targets: None,
             cache: HashMap::new(),
             cache_tolerance: 0.0,
@@ -301,6 +368,30 @@ impl Painter {
             ],
         });
         self.live.insert(viewer, group);
+    }
+
+    /// The timeline's traces not uploaded yet, each shown whole.
+    pub fn upload_traces(&mut self, device: &wgpu::Device, timeline: &Timeline) {
+        for trace in &timeline.traces[self.traces.len()..] {
+            let boxes = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("trace boxes"),
+                contents: bytemuck::cast_slice(&trace.boxes),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("trace"),
+                size: std::mem::size_of::<TraceUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("trace"),
+                layout: &self.trace_uniform_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() }],
+            });
+            self.traces.push(TraceGpu { boxes, count: trace.boxes.len() as u32, uniform, group });
+            self.trace_windows.push([0.0, trace.duration]);
+        }
     }
 
     /// A multisampled target and its resolved copy (readable as a texture), with a bind group for it.
@@ -389,6 +480,7 @@ impl Painter {
         zoom: &Zoom,
     ) {
         self.upload_images(device, queue, images);
+        self.upload_traces(device, timeline);
         let viewport = letterbox(timeline.frame, size);
         let max = device.limits().max_texture_dimension_2d;
         let inner = (
@@ -457,6 +549,17 @@ impl Painter {
                     }
                     let first = quad(&mut image_vertices, placement.rect, placement.opacity);
                     commands.push(Command::Image { image: placement.image, first });
+                }
+                Item::Trace { trace, rect } => {
+                    let [cx, cy, w, h] = rect;
+                    let uniform = TraceUniform {
+                        rect: [cx - w / 2.0, cy + h / 2.0, w, h],
+                        window: self.trace_windows[trace],
+                        rows: timeline.traces[trace].rows.max(1.0),
+                        min_width: timeline.frame[0] / (zoom.scale * viewport[2]),
+                    };
+                    queue.write_buffer(&self.traces[trace].uniform, 0, bytemuck::bytes_of(&uniform));
+                    commands.push(Command::Trace(trace));
                 }
                 Item::Live { viewer, rect, round } => {
                     if self.live.contains_key(&viewer) {
@@ -535,6 +638,13 @@ impl Painter {
                     Command::Shapes(range) => shapes(&mut pass, range),
                     Command::Image { image, first } => picture(&mut pass, &self.image_pipeline, &self.images[*image], *first),
                     Command::Live { viewer, first } => picture(&mut pass, &self.image_pipeline, &self.live[viewer], *first),
+                    Command::Trace(trace) => {
+                        let gpu = &self.traces[*trace];
+                        pass.set_pipeline(&self.trace_pipeline);
+                        pass.set_bind_group(1, &gpu.group, &[]);
+                        pass.set_vertex_buffer(0, gpu.boxes.slice(..));
+                        pass.draw(0..6, 0..gpu.count);
+                    }
                     Command::Layer { shapes: range, first } => {
                         // the layer's shapes over transparent black, then the layer over the slide
                         drop(pass);
@@ -571,6 +681,7 @@ impl Painter {
             pass.draw(0..3, 0..1);
         }
         queue.submit([encoder.finish()]);
+        self.labels.draw(device, queue, timeline, &self.trace_windows, time, target, format, size, zoom, self.hover);
     }
 }
 

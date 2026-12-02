@@ -153,6 +153,57 @@ pub struct LiveSpan {
     pub round: bool,
 }
 
+/// A profiler trace's box: start and duration (µs from the trace's start), row (top
+/// to bottom) and RGBA. Drawn as one instanced quad each.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct TraceBox {
+    pub start: f32,
+    pub duration: f32,
+    pub row: f32,
+    pub color: [f32; 4],
+}
+
+/// A profiler trace: its boxes and their names (empty: no label), how many rows they
+/// take and how long it lasts (µs).
+pub struct Trace {
+    pub boxes: Vec<TraceBox>,
+    pub names: Vec<String>,
+    pub rows: f32,
+    pub duration: f32,
+}
+
+/// The narrowest time window a trace zooms to (µs): its times are f32, exact to ~0.01 µs.
+const MIN_WINDOW: f32 = 0.5;
+
+impl Trace {
+    /// `window` (µs) zoomed by `factor` (> 1: in) around the time at `at` (0: its left, 1: its right),
+    /// at most the whole trace.
+    pub fn zoom(&self, window: [f32; 2], at: f32, factor: f32) -> [f32; 2] {
+        let [t0, t1] = window;
+        let fixed = t0 + at * (t1 - t0);
+        let width = ((t1 - t0) / factor).clamp(MIN_WINDOW, self.duration.max(MIN_WINDOW));
+        self.pan([fixed - at * width, fixed + (1.0 - at) * width], 0.0)
+    }
+
+    /// `window` moved by `fraction` of its width (> 0: later times), within the trace.
+    pub fn pan(&self, window: [f32; 2], fraction: f32) -> [f32; 2] {
+        let width = window[1] - window[0];
+        let t0 = (window[0] + fraction * width).clamp(0.0, (self.duration - width).max(0.0));
+        [t0, t0 + width]
+    }
+}
+
+/// Trace `trace` over `rect` (center, width, height in frame units) during `span`,
+/// over the slide (under live views), its labels at most `text_size` (frame units) high.
+#[derive(Clone, Copy, Debug)]
+pub struct TraceSpan {
+    pub trace: usize,
+    pub rect: [f32; 4],
+    pub span: [f64; 2],
+    pub text_size: f32,
+}
+
 /// One step of the presentation: it ends at `time`, where the player pauses.
 #[derive(Clone, Debug)]
 pub struct Mark {
@@ -171,6 +222,8 @@ pub struct Timeline {
     pub placements: Vec<Placement>,
     pub clips: Vec<Clip>,
     pub lives: Vec<LiveSpan>,
+    pub traces: Vec<Trace>,
+    pub trace_spans: Vec<TraceSpan>,
     pub rates: Vec<Rate>,
     pub marks: Vec<Mark>,
     pub background: [f32; 4],
@@ -184,6 +237,7 @@ pub enum Item<'a> {
     Shape { shape: Cow<'a, Shape>, id: Option<usize>, layer: Option<(usize, f32)> },
     Image(Placement),
     Live { viewer: usize, rect: [f32; 4], round: bool },
+    Trace { trace: usize, rect: [f32; 4] },
 }
 
 /// Stroke width of the outline in Write, in frame units (manim: 2 × 0.01).
@@ -213,6 +267,7 @@ impl Timeline {
                 Some(item)
             })
             .collect();
+        items.extend(self.traces_at(time).map(|i| Item::Trace { trace: self.trace_spans[i].trace, rect: self.trace_spans[i].rect }));
         items.extend(self.live_at(time).map(|i| Item::Live { viewer: self.lives[i].viewer, rect: self.lives[i].rect, round: self.lives[i].round }));
         items
     }
@@ -220,6 +275,11 @@ impl Timeline {
     /// Indices of the live views shown at `time`.
     pub fn live_at(&self, time: f64) -> impl DoubleEndedIterator<Item = usize> + '_ {
         (0..self.lives.len()).filter(move |&i| self.lives[i].span[0] <= time && time < self.lives[i].span[1])
+    }
+
+    /// Indices of the trace spans shown at `time`.
+    pub fn traces_at(&self, time: f64) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        (0..self.trace_spans.len()).filter(move |&i| self.trace_spans[i].span[0] <= time && time < self.trace_spans[i].span[1])
     }
 
     fn progress(&self, clip: &Clip, time: f64) -> f32 {
@@ -351,6 +411,18 @@ fn split(c: [[f32; 2]; 4], t: f32) -> ([[f32; 2]; 4], [[f32; 2]; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trace_zooms_around_the_cursor_and_stays_within_itself() {
+        let trace = Trace { boxes: vec![], names: vec![], rows: 1.0, duration: 1000.0 };
+        let window = trace.zoom([0.0, 1000.0], 0.25, 4.0);
+        assert_eq!(window, [187.5, 437.5]); // 250 µs stays a quarter in
+        assert_eq!(trace.zoom(window, 0.5, 0.01), [0.0, 1000.0]); // out: no more than the whole
+        assert_eq!(trace.zoom([0.0, 1.0], 0.5, 100.0)[1] - trace.zoom([0.0, 1.0], 0.5, 100.0)[0], MIN_WINDOW);
+        assert_eq!(trace.pan([100.0, 200.0], 0.5), [150.0, 250.0]);
+        assert_eq!(trace.pan([100.0, 200.0], -5.0), [0.0, 100.0]);
+        assert_eq!(trace.pan([800.0, 900.0], 5.0), [900.0, 1000.0]);
+    }
 
     fn line(a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]> {
         let lerp = |t: f32| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];

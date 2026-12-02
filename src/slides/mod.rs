@@ -2,6 +2,7 @@
 //! drawn live, at any moment, in a window or offscreen (see `timeline`).
 //! Python builds the timeline (llandau.scene); this draws and presents it.
 
+pub mod labels;
 pub mod live;
 pub mod paint;
 pub mod player;
@@ -18,7 +19,7 @@ use crate::render::{Gpu, Offscreen};
 use live::{Entry, Lives};
 use crate::{runtime_error, value_error};
 use paint::{Image, Painter};
-use timeline::{Clip, Kind, LiveSpan, Mark, Placement, Rate, Shape, Style, Timeline};
+use timeline::{Clip, Kind, LiveSpan, Mark, Placement, Rate, Shape, Style, Timeline, Trace, TraceBox, TraceSpan};
 
 /// A deck's timeline, drawn with its own GPU device.
 #[pyclass(unsendable, module = "llandau._core")]
@@ -219,6 +220,52 @@ impl Slides {
         self.timeline.lives.len() - 1
     }
 
+    /// A profiler trace: boxes (n, 7) of start and duration (µs from the trace's start), row
+    /// (0 at the top) and RGBA, and their labels (names; "": none), in `rows` rows, lasting
+    /// `duration` µs. Returns its id.
+    fn add_trace(&mut self, boxes: PyReadonlyArray2<f32>, names: Vec<String>, rows: f32, duration: f32) -> PyResult<usize> {
+        if boxes.shape()[1] != 7 || boxes.shape()[0] == 0 || names.len() != boxes.shape()[0] {
+            return Err(value_error("boxes: (n > 0, 7): start, duration, row, RGBA; a name per box"));
+        }
+        let boxes = boxes
+            .as_array()
+            .rows()
+            .into_iter()
+            .map(|b| TraceBox { start: b[0], duration: b[1], row: b[2], color: [b[3], b[4], b[5], b[6]] })
+            .collect();
+        self.timeline.traces.push(Trace { boxes, names, rows, duration });
+        Ok(self.timeline.traces.len() - 1)
+    }
+
+    /// Trace `trace` drawn over `rect` (center, width, height in frame units) from `start`
+    /// until `end`, its labels at most `text_size` frame units high. In the player the wheel
+    /// zooms its time axis, a drag pans it, and the box under the cursor shows its name and duration.
+    fn add_trace_span(&mut self, trace: usize, rect: (f32, f32, f32, f32), start: f64, end: f64, text_size: f32) -> PyResult<()> {
+        if trace >= self.timeline.traces.len() {
+            return Err(value_error(format!("no trace {trace}")));
+        }
+        let rect = [rect.0, rect.1, rect.2, rect.3];
+        self.timeline.trace_spans.push(TraceSpan { trace, rect, span: [start, end], text_size });
+        Ok(())
+    }
+
+    /// The font file (TTF or OTF) the traces' labels are written in (default: egui's).
+    fn set_label_font(&mut self, path: &str) -> PyResult<()> {
+        let data = std::fs::read(path).map_err(|e| value_error(format!("{path}: {e}")))?;
+        self.gpu()?.1.labels.set_font(data);
+        Ok(())
+    }
+
+    /// Show `window` (µs from its start) of trace `trace`, as zooming in the player would.
+    fn set_trace_window(&mut self, trace: usize, window: (f32, f32)) -> PyResult<()> {
+        self.gpu()?;
+        let (gpu, painter) = self.gpu.as_mut().unwrap();
+        painter.upload_traces(&gpu.device, &self.timeline);
+        let slot = painter.trace_windows.get_mut(trace).ok_or_else(|| value_error(format!("no trace {trace}")))?;
+        *slot = [window.0, window.1];
+        Ok(())
+    }
+
     /// The end of a step: the presentation pauses at `time`. `slide` numbers
     /// the slide it belongs to; `notes` are the step's notes. With `looping`, the step
     /// replays from its start until the presenter moves on. With `paused`, arriving from
@@ -260,6 +307,7 @@ impl Slides {
         let size = (width.max(1), height.max(1));
         self.gpu()?;
         let (gpu, painter) = self.gpu.as_mut().unwrap();
+        painter.hover = None; // no tooltip in exports
         let target = Offscreen::ensure(&mut self.offscreen, &gpu.device, size, FORMAT);
         painter.draw(&gpu.device, &gpu.queue, &self.timeline, &self.images, time, target.view(), FORMAT, size, &zoom::Zoom::default());
         let pixels = target.read(gpu);

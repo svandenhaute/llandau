@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -123,6 +124,9 @@ class _Builder:
         # live views: one viewer per (scene, theme); spans waiting for their step's end
         self.viewers = {}
         self.pending_lives = []
+        # profiler traces: one per file; spans waiting for their step's end
+        self.traces = {}
+        self.pending_traces = []
 
     # --- geometry ---------------------------------------------------------------------
 
@@ -310,6 +314,23 @@ class _Builder:
         for viewer, rect, start, enter, camera, opens, play, playing, frame, round_ in self.pending_lives:
             self.slides.add_live(viewer, rect, start, t, enter, camera, opens, play, playing, frame, round_)
         self.pending_lives = []
+        for trace, region, start, text_size in self.pending_traces:
+            self.slides.add_trace_span(trace, region, start, t, text_size)
+        self.pending_traces = []
+
+    def trace(self, scene, path, region, text_size: float):
+        """Show the profiler trace in file `path` over `region` until the next mark, its labels
+        at most `text_size` frame units high."""
+        from . import trace
+        from .theme import FONT
+        if not self.traces and (font := trace.font_file(FONT)):
+            self.slides.set_label_font(font)  # the deck's font
+        key = str(Path(path).resolve())
+        if key not in self.traces:
+            t = trace.load(path)
+            self.traces[key] = self.slides.add_trace(t["boxes"], t["names"], t["rows"], t["duration"])
+        rect = ((region.x0 + region.x1) / 2, (region.y0 + region.y1) / 2, region.width, region.height)
+        self.pending_traces.append((self.traces[key], rect, scene.time, text_size))
 
     def live(self, scene, name: str, theme: str, region, view: dict, opens=None, state: dict | None = None,
              play: list | None = None, round_: bool = False):
@@ -568,7 +589,7 @@ def build(scenes, background=None):
         builder.scene = scene
         builder.sync(scene, t)
         scene.construct()
-        if scene.time <= scene._slide_start or builder.pending_lives:
+        if scene.time <= scene._slide_start or builder.pending_lives or builder.pending_traces:
             scene.wait(MIN_STEP)  # a slide (or live step) that only adds things still shows them
         scene.next_slide()  # the end of the last step
         # a background other than the deck's (set in setup or construct): a rectangle behind everything

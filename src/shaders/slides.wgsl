@@ -32,6 +32,42 @@ fn shape_fs(in: ShapeOut) -> @location(0) vec4<f32> {
     return in.color;
 }
 
+// A profiler trace: one instanced quad per box, its time window (µs) mapped onto its
+// rectangle, so that zooming and panning it only changes this uniform.
+struct TraceView {
+    // left, top, width, height (frame units)
+    rect: vec4<f32>,
+    // the times at the rectangle's left and right edges
+    window: vec2<f32>,
+    rows: f32,
+    // the narrowest box drawn (a pixel, in frame units)
+    min_width: f32,
+};
+@group(1) @binding(2) var<uniform> trace: TraceView;
+
+@vertex
+fn trace_vs(
+    @builtin(vertex_index) index: u32,
+    @location(0) start: f32,
+    @location(1) duration: f32,
+    @location(2) row: f32,
+    @location(3) color: vec4<f32>,
+) -> ShapeOut {
+    let scale = trace.rect.z / (trace.window.y - trace.window.x);
+    let left = (start - trace.window.x) * scale;
+    let right = max((start + duration - trace.window.x) * scale, left + trace.min_width);
+    let height = trace.rect.w / trace.rows;
+    let top = trace.rect.y - row * height;
+    // two triangles; clipped to the rectangle (a box out of it collapses onto its edge)
+    let corner = array(vec2(0.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0))[index];
+    let x = clamp(mix(left, right, corner.x), 0.0, trace.rect.z);
+    let y = top - corner.y * 0.85 * height;
+    var out: ShapeOut;
+    out.clip = vec4((vec2(trace.rect.x + x, y) - frame.offset) * frame.scale, 0.0, 1.0);
+    out.color = color;
+    return out;
+}
+
 @group(1) @binding(0) var image: texture_2d<f32>;
 @group(1) @binding(1) var image_sampler: sampler;
 
