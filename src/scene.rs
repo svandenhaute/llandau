@@ -278,6 +278,8 @@ pub struct Scene {
     pub bond_radius: f32,
     pub stick_radius: f32,
     pub tube_radius: f32,
+    /// curve samples per residue of the backbone tube (more: smoother bends)
+    pub tube_samples: usize,
     pub arrow_radius: f32,
     pub trails: Trails,
     pub discrete_trails: DiscreteTrails,
@@ -307,7 +309,7 @@ struct Palette {
     backbone: Option<Vec<Rgba>>,
 }
 
-/// Curve samples per residue of the backbone tube.
+/// Curve samples per residue of the backbone tube, by default.
 const TUBE_SAMPLES: usize = 6;
 
 impl Default for Scene {
@@ -322,6 +324,7 @@ impl Default for Scene {
             bond_radius: 0.12,
             stick_radius: 0.16,
             tube_radius: 0.32,
+            tube_samples: TUBE_SAMPLES,
             arrow_radius: 0.05,
             trails: Trails { visible: true, colors: None, segment_ids: None, opacity: 1.0, radius: 0.02, window: None },
             discrete_trails: DiscreteTrails { visible: false, color: None, opacity: 1.0, radius: 0.06 },
@@ -568,7 +571,7 @@ impl Scene {
                 let (a, b) = (backbone[residue + segment], backbone[(residue + segment + 1).min(backbone.len() - 1)]);
                 theme::fade(a, b, t, a[3])
             };
-            let samples = protein::spline(&points, TUBE_SAMPLES);
+            let samples = protein::spline(&points, self.tube_samples);
             for pair in samples.windows(2) {
                 let ((p, si, ti), (q, sj, tj)) = (pair[0], pair[1]);
                 tubes.push(LatheInstance::new(p, q, self.tube_radius, color_at(si, ti), color_at(sj, tj)));

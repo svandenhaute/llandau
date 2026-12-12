@@ -664,6 +664,19 @@ impl Viewer {
         Ok(())
     }
 
+    /// Curve samples per residue of the backbone tube (default 6): more make bends smoother, the
+    /// joints between its straight pieces invisible.
+    #[getter]
+    fn tube_samples(&self) -> usize {
+        self.scene.tube_samples
+    }
+
+    #[setter]
+    fn set_tube_samples(&mut self, samples: usize) {
+        self.scene.tube_samples = samples.max(1);
+        self.changed(LOOK);
+    }
+
     /// Infer the bonds anew in every frame (and the ghost) from the atoms' distances,
     /// instead of keeping the bonds the structure was loaded with (on by default).
     #[getter]
