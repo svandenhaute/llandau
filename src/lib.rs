@@ -638,6 +638,19 @@ impl Viewer {
         Ok(())
     }
 
+    /// Width of the outline in flat shading, in angstrom (default 0.04; drawn at least 1.2 pixels wide,
+    /// a bit wider in front and narrower behind); 0 draws no outline.
+    #[getter]
+    fn outline_width(&self) -> f32 {
+        self.renderer.outline_width
+    }
+
+    #[setter]
+    fn set_outline_width(&mut self, width: f32) {
+        self.renderer.outline_width = width.max(0.0);
+        self.changed(FRAME);
+    }
+
     /// "atoms" (ball and stick) or "protein" (backbone tube and side chains; needs roles).
     #[getter]
     fn style(&self) -> &'static str {

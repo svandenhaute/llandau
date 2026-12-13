@@ -18,8 +18,9 @@ use crate::surface::MeshVertex;
 pub const SAMPLES: u32 = 4;
 /// Between the raw table colors (1.0, washed out) and an exact sRGB decode (2.2).
 pub const DEFAULT_COLOR_GAMMA: f32 = 1.6;
-/// Outline in flat shading: this many angstrom wide, but at least this many pixels.
-const OUTLINE_WIDTH: f32 = 0.04;
+/// Outline in flat shading: this many angstrom wide by default (Renderer::outline_width), but at least
+/// this many pixels.
+pub const DEFAULT_OUTLINE_WIDTH: f32 = 0.04;
 const OUTLINE_MIN_PIXELS: f32 = 1.2;
 /// Halo in flat shading: a ring of outline color around each atom, this many angstrom wide,
 /// drawn this far behind the atom's back. Atoms close behind (bonded neighbors) cover it;
@@ -250,6 +251,8 @@ pub struct Renderer {
     /// flat colors with an outline instead of lighting
     pub flat: bool,
     pub outline: [f32; 4],
+    /// outline width in flat shading, in angstrom (at least OUTLINE_MIN_PIXELS); 0: no outline
+    pub outline_width: f32,
     /// how far the farthest atoms fade towards the background (0: no fog)
     pub fog: f32,
     /// (center, radius) of the spheres last uploaded, for the depth range
@@ -333,6 +336,7 @@ impl Renderer {
             color_gamma: DEFAULT_COLOR_GAMMA,
             flat: false,
             outline: [0.0, 0.0, 0.0, 1.0],
+            outline_width: DEFAULT_OUTLINE_WIDTH,
             fog: DEFAULT_FOG,
             depth_spheres: Vec::new(),
         }
@@ -420,7 +424,12 @@ impl Renderer {
             proj: camera.projection(aspect).to_cols_array_2d(),
             viewport: [viewport[2], viewport[3], self.trails.radius, 0.0],
             light: light.extend(self.color_gamma).to_array(),
-            shading: [if self.flat { 1.0 } else { 0.0 }, OUTLINE_WIDTH, OUTLINE_MIN_PIXELS, HALO_WIDTH],
+            shading: [
+                if self.flat { 1.0 } else { 0.0 },
+                self.outline_width,
+                if self.outline_width > 0.0 { OUTLINE_MIN_PIXELS } else { 0.0 },
+                HALO_WIDTH,
+            ],
             outline: self.outline,
             background: self.background,
             cue: [near, far, self.fog, HALO_DEPTH],

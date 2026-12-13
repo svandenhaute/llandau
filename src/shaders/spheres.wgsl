@@ -88,12 +88,20 @@ fn fs(in: VertexOut) -> FragmentOut {
     let t = b - sqrt(max(b * b - c, 0.0));
     let hit = t * ray;
     let normal = normalize(hit - in.center);
-    let clip = g.proj * vec4(hit, 1.0);
+    var clip = g.proj * vec4(hit, 1.0);
 
     var color = shade(linear(in.color.rgb), normal, -ray);
     if g.shading.x > 0.5 {
-        let amount = (1.0 - in.joint) * outline(pixels, in.center.z);
+        // Joints are outlined too, and in depth set back by a quarter of their radius: a joint as wide as its tube
+        // otherwise ties with the tube's cylinders at the tube's silhouette (at fine tube_samples, all along it) and
+        // cuts their outline into dashes. Set back, the cylinders win every tie, and a joint's outlined rim shows only
+        // where no cylinder covers it: the outside of bends and the ends.
+        let amount = outline(pixels, in.center.z);
         color = mix(linear(in.color.rgb), linear(g.outline.rgb), amount);
+        if in.joint > 0.5 {
+            let back = hit * ((hit.z - 0.25 * in.radius) / hit.z);
+            clip = g.proj * vec4(back, 1.0);
+        }
     }
 
     // the halo's pixels are opaque, so the silhouette's edge is too
