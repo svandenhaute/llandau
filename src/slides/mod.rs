@@ -19,7 +19,7 @@ use crate::render::{Gpu, Offscreen};
 use live::{Entry, Lives};
 use crate::{runtime_error, value_error};
 use paint::{Image, Painter};
-use timeline::{Clip, Kind, LiveSpan, Mark, Placement, Rate, Shape, Style, Timeline, Trace, TraceBox, TraceSpan};
+use timeline::{Clip, Kind, LiveSpan, Mark, Placement, Rate, Shape, SplineSpan, Style, Timeline, Trace, TraceBox, TraceSpan};
 
 /// A deck's timeline, drawn with its own GPU device.
 #[pyclass(unsendable, module = "llandau._core")]
@@ -281,6 +281,61 @@ impl Slides {
         Ok(())
     }
 
+    /// A B-spline of `degree` the presenter edits by dragging its control points (n, 2) (frame units, y up), with
+    /// `knots` (n + degree + 1, nondecreasing), from `start` until `end`: its curve and control polygon in their
+    /// styles (see add_shape), `marker` (points (4 × curves, 2) around the origin, and a style) on every control
+    /// point, and `joint` (the same, or None) where its pieces meet. A dragged point stays within `bounds`
+    /// (x0, y0, x1, y1).
+    #[pyo3(signature = (control, knots, degree, curve, polygon, marker, joint, bounds, start, end))]
+    #[allow(clippy::too_many_arguments)]
+    fn add_spline(
+        &mut self,
+        control: PyReadonlyArray2<f32>,
+        knots: Vec<f32>,
+        degree: usize,
+        curve: PyReadonlyArray1<f32>,
+        polygon: PyReadonlyArray1<f32>,
+        marker: (PyReadonlyArray2<f32>, PyReadonlyArray1<f32>),
+        joint: Option<(PyReadonlyArray2<f32>, PyReadonlyArray1<f32>)>,
+        bounds: (f32, f32, f32, f32),
+        start: f64,
+        end: f64,
+    ) -> PyResult<()> {
+        let style = |a: &PyReadonlyArray1<f32>| -> PyResult<Style> {
+            let a = a.as_slice()?;
+            if ![9, 11, 12].contains(&a.len()) {
+                return Err(value_error("style: fill RGBA, stroke RGBA, stroke width (and join, cap, stacked)"));
+            }
+            Ok(Style::from_array(a))
+        };
+        let shape = |(points, s): &(PyReadonlyArray2<f32>, PyReadonlyArray1<f32>)| -> PyResult<Shape> {
+            Ok(Shape { points: control_points(points)?, style: style(s)? })
+        };
+        let array = control.as_array();
+        if array.shape()[1] != 2 {
+            return Err(value_error("control: (n, 2)"));
+        }
+        let control: Vec<[f32; 2]> = array.rows().into_iter().map(|r| [r[0], r[1]]).collect();
+        if control.len() <= degree || knots.len() != control.len() + degree + 1 {
+            return Err(value_error("knots: control points + degree + 1 of them, more control points than the degree"));
+        }
+        if knots.windows(2).any(|w| w[1] < w[0]) {
+            return Err(value_error("knots: nondecreasing"));
+        }
+        self.timeline.splines.push(SplineSpan {
+            control,
+            knots,
+            degree,
+            curve: style(&curve)?,
+            polygon: style(&polygon)?,
+            marker: shape(&marker)?,
+            joint: joint.as_ref().map(shape).transpose()?,
+            bounds: [bounds.0, bounds.1, bounds.2, bounds.3],
+            span: [start, end],
+        });
+        Ok(())
+    }
+
     /// The font file (TTF or OTF) the traces' labels are written in (default: egui's).
     fn set_label_font(&mut self, path: &str) -> PyResult<()> {
         let data = std::fs::read(path).map_err(|e| value_error(format!("{path}: {e}")))?;
@@ -349,7 +404,16 @@ impl Slides {
 
     /// Present the deck in a window, from step `start`; returns when it closes.
     /// screenshot: draw the end of that step into this PNG file and close.
-    #[pyo3(signature = (start = 0, fullscreen = false, title = None, size = (1280.0, 720.0), screenshot = None))]
+    /// reload: reload(step) -> (deck, start) or None, called on Shift + R (and, with watch =
+    /// (a file or folder, the time it was last modified in seconds since the epoch as the deck was
+    /// built, the names at a folder's top not to watch), when anything watched is modified;
+    /// hidden entries and __pycache__ are never watched): a rebuilt deck (another Slides) and the
+    /// step to show in it, shown in the same window; None keeps this one. The rebuilt deck's
+    /// contents move into this one (and this one's into it): after a reload, this object holds the
+    /// rebuilt deck.
+    #[pyo3(signature = (start = 0, fullscreen = false, title = None, size = (1280.0, 720.0), screenshot = None,
+                        reload = None, watch = None))]
+    #[allow(clippy::too_many_arguments)]
     fn play(
         &mut self,
         py: Python<'_>,
@@ -358,12 +422,14 @@ impl Slides {
         title: Option<String>,
         size: (f64, f64),
         screenshot: Option<String>,
+        reload: Option<Py<PyAny>>,
+        watch: Option<(String, f64, Vec<String>)>,
     ) -> PyResult<()> {
         self.gpu()?;
         let title = title.unwrap_or_else(|| "slides".into());
-        let options = player::Options { title, size, fullscreen, start, screenshot };
+        let options = player::Options { title, size, fullscreen, start, screenshot, reload, watch };
         let (gpu, painter) = self.gpu.as_mut().unwrap();
-        player::play(py, gpu, painter, &self.timeline, &self.images, &mut self.lives, options)
+        player::play(py, gpu, painter, &mut self.timeline, &mut self.images, &mut self.lives, options)
     }
 }
 

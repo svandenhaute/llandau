@@ -148,6 +148,35 @@ class Deck(Scene):
         region = region if region is not None else R.body
         self._builder.trace(self, path, region, self.theme.label * TYPST_SCALE, Color(self.theme.fg).to_rgba())
 
+    def spline(self, control, knots=None, degree: int = 3, region: Region | None = None, color=None,
+               width: float = 4, polygon_color="#9a9a9a", polygon_width: float = 1.5, marker=None, joint=None):
+        """The next step shows a B-spline the presenter edits: in the player, a press near one of its
+        control points grabs it and a drag moves it, the curve following. Like trace(), right after a
+        reveal/step this only marks the upcoming step.
+
+        control        (n, 2) control points, frame units
+        knots          n + degree + 1 of them (default: clamped and uniform, its ends at the end points)
+        region         where a dragged point stays (default R.body)
+        color, width   the curve's stroke (default: the theme's foreground)
+        polygon_*      the control polygon's stroke
+        marker, joint  VMobjects drawn centered on each control point and where the pieces meet
+                       (default: a ring on the points, a small dot at the joints; joint=False: none)
+        """
+        from .shapes import Dot
+        control = np.asarray(control, dtype=float)[:, :2]
+        n = len(control)
+        if knots is None:
+            knots = [0.0] * (degree + 1) + [float(i) for i in range(1, n - degree)] + [float(n - degree)] * (degree + 1)
+        fg = self.theme.fg
+        color = fg if color is None else color
+        if marker is None:
+            marker = Dot(radius=0.11, color=self.theme.bg, stroke_width=3).set_stroke(color, 3)
+        if joint is None:
+            joint = Dot(radius=0.05, color=color)
+        Scene.next_slide(self)
+        self._builder.spline(self, control, list(map(float, knots)), degree, region if region is not None else R.body,
+                             color, width, polygon_color, polygon_width, marker, None if joint is False else joint)
+
     def title(self, s: str, anim=None, pause: bool = False, **kwargs):
         """Slide title in the title band. By default added without ending the step."""
         mob = _title(s, **kwargs)

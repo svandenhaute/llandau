@@ -212,6 +212,103 @@ pub struct TraceSpan {
     pub text_color: [f32; 4],
 }
 
+/// A B-spline whose control points the presenter drags in the player: `control` (frame units,
+/// y up; changed by the drags), its knots (`control.len() + degree + 1` of them, nondecreasing),
+/// drawn during `span` as its curve, its control polygon, a `marker` (a shape around the origin)
+/// on each control point and a `joint` one where its pieces meet. A dragged point stays within
+/// `bounds` (x0, y0, x1, y1).
+#[derive(Clone, Debug)]
+pub struct SplineSpan {
+    pub control: Vec<[f32; 2]>,
+    pub knots: Vec<f32>,
+    pub degree: usize,
+    pub curve: Style,
+    pub polygon: Style,
+    pub marker: Shape,
+    pub joint: Option<Shape>,
+    pub bounds: [f32; 4],
+    pub span: [f64; 2],
+}
+
+impl SplineSpan {
+    /// The curve as cubic Béziers, one per nonempty knot span (exact: a piece of a cubic
+    /// B-spline is a cubic; a lower degree's pieces are raised to cubics, which is exact too).
+    pub fn beziers(&self) -> Vec<[f32; 2]> {
+        let (p, t, c) = (self.degree, &self.knots, &self.control);
+        // the derivative: a B-spline of degree p - 1 on the inner knots (de Boor)
+        let derivative: Vec<[f32; 2]> = (0..c.len().saturating_sub(1))
+            .map(|i| {
+                let h = t[i + p + 1] - t[i + 1];
+                let s = if h > 0.0 { p as f32 / h } else { 0.0 };
+                [s * (c[i + 1][0] - c[i][0]), s * (c[i + 1][1] - c[i][1])]
+            })
+            .collect();
+        let mut out = Vec::new();
+        for k in p..c.len() {
+            let (a, b) = (t[k], t[k + 1]);
+            if b <= a {
+                continue;
+            }
+            let (pa, pb) = (de_boor(k, a, t, c, p), de_boor(k, b, t, c, p));
+            let (da, db) = if p == 0 {
+                ([0.0; 2], [0.0; 2])
+            } else {
+                (de_boor(k - 1, a, &t[1..], &derivative, p - 1), de_boor(k - 1, b, &t[1..], &derivative, p - 1))
+            };
+            let h = (b - a) / 3.0;
+            out.extend([pa, [pa[0] + h * da[0], pa[1] + h * da[1]], [pb[0] - h * db[0], pb[1] - h * db[1]], pb]);
+        }
+        out
+    }
+
+    /// What it draws, bottom to top: the control polygon, the curve, the joints, the markers.
+    pub fn shapes(&self) -> Vec<Shape> {
+        let mut shapes = Vec::new();
+        let polygon: Vec<[f32; 2]> = self
+            .control
+            .windows(2)
+            .flat_map(|w| {
+                let (a, b) = (w[0], w[1]);
+                let at = |f: f32| [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])];
+                [a, at(1.0 / 3.0), at(2.0 / 3.0), b]
+            })
+            .collect();
+        shapes.push(Shape { points: polygon, style: self.polygon });
+        let curve = self.beziers();
+        let moved = |shape: &Shape, to: [f32; 2]| Shape {
+            points: shape.points.iter().map(|q| [q[0] + to[0], q[1] + to[1]]).collect(),
+            style: shape.style,
+        };
+        let joints: Vec<[f32; 2]> = curve.chunks(4).skip(1).map(|piece| piece[0]).collect();
+        shapes.push(Shape { points: curve, style: self.curve });
+        if let Some(joint) = &self.joint {
+            shapes.extend(joints.into_iter().map(|at| moved(joint, at)));
+        }
+        shapes.extend(self.control.iter().map(|&at| moved(&self.marker, at)));
+        shapes
+    }
+
+    /// `point` kept within the bounds.
+    pub fn clamp(&self, point: [f32; 2]) -> [f32; 2] {
+        let [x0, y0, x1, y1] = self.bounds;
+        [point[0].clamp(x0, x1), point[1].clamp(y0, y1)]
+    }
+}
+
+/// The B-spline of degree `p` (knots `t`, control points `c`) at `x`, on knot span `k`
+/// (t[k] <= x <= t[k + 1]): de Boor's algorithm.
+fn de_boor(k: usize, x: f32, t: &[f32], c: &[[f32; 2]], p: usize) -> [f32; 2] {
+    let mut d: Vec<[f32; 2]> = (0..=p).map(|j| c[j + k - p]).collect();
+    for r in 1..=p {
+        for j in (r..=p).rev() {
+            let (lo, hi) = (t[j + k - p], t[j + 1 + k - r]);
+            let alpha = if hi > lo { (x - lo) / (hi - lo) } else { 0.0 };
+            d[j] = [(1.0 - alpha) * d[j - 1][0] + alpha * d[j][0], (1.0 - alpha) * d[j - 1][1] + alpha * d[j][1]];
+        }
+    }
+    d[p]
+}
+
 /// One step of the presentation: it ends at `time`, where the player pauses.
 #[derive(Clone, Debug)]
 pub struct Mark {
@@ -232,6 +329,7 @@ pub struct Timeline {
     pub lives: Vec<LiveSpan>,
     pub traces: Vec<Trace>,
     pub trace_spans: Vec<TraceSpan>,
+    pub splines: Vec<SplineSpan>,
     pub rates: Vec<Rate>,
     pub marks: Vec<Mark>,
     pub background: [f32; 4],
@@ -275,6 +373,9 @@ impl Timeline {
                 Some(item)
             })
             .collect();
+        for i in self.splines_at(time) {
+            items.extend(self.splines[i].shapes().into_iter().map(|shape| Item::Shape { shape: Cow::Owned(shape), id: None, layer: None }));
+        }
         items.extend(self.traces_at(time).map(|i| Item::Trace { trace: self.trace_spans[i].trace, rect: self.trace_spans[i].rect }));
         items.extend(self.live_at(time).map(|i| Item::Live { viewer: self.lives[i].viewer, rect: self.lives[i].rect, round: self.lives[i].round }));
         items
@@ -283,6 +384,11 @@ impl Timeline {
     /// Indices of the live views shown at `time`.
     pub fn live_at(&self, time: f64) -> impl DoubleEndedIterator<Item = usize> + '_ {
         (0..self.lives.len()).filter(move |&i| self.lives[i].span[0] <= time && time < self.lives[i].span[1])
+    }
+
+    /// Indices of the editable splines shown at `time`.
+    pub fn splines_at(&self, time: f64) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        (0..self.splines.len()).filter(move |&i| self.splines[i].span[0] <= time && time < self.splines[i].span[1])
     }
 
     /// Indices of the trace spans shown at `time`.
@@ -435,6 +541,37 @@ mod tests {
     fn line(a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]> {
         let lerp = |t: f32| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
         vec![a, lerp(1.0 / 3.0), lerp(2.0 / 3.0), b]
+    }
+
+    #[test]
+    fn a_clamped_cubic_spline_becomes_its_beziers() {
+        let style = Style { fill: [0.0; 4], stroke: [0.0; 4], width: 0.0, join: Join::Miter, cap: Cap::Butt, stacked: false };
+        let marker = Shape { points: vec![], style };
+        // one segment: the clamped cubic B-spline is the Bézier of its control points
+        let control = vec![[0.0, 0.0], [1.0, 2.0], [3.0, 2.0], [4.0, 0.0]];
+        let one = SplineSpan { control: control.clone(), knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], degree: 3,
+                               curve: style, polygon: style, marker: marker.clone(), joint: None,
+                               bounds: [-9.0, -9.0, 9.0, 9.0], span: [0.0, 1.0] };
+        for (a, b) in one.beziers().iter().zip(&control) {
+            assert!((a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5);
+        }
+        // two segments: the pieces meet at the knot, at the classic midpoint construction, and are C2 there
+        let two = SplineSpan { control: vec![[0.0, 0.0], [1.0, 0.0], [2.0, 2.0], [3.0, 0.0], [4.0, 0.0]],
+                               knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 2.0], ..one };
+        let b = two.beziers();
+        assert_eq!(b.len(), 8);
+        assert_eq!(b[0], [0.0, 0.0]);
+        assert_eq!(b[7], [4.0, 0.0]);
+        assert_eq!(b[3], b[4]);
+        // the joint: (P1 + 2 P2 + P3) / 4 for knots 0,0,0,0,1,2,2,2,2 ... here x = 2, y = 1
+        assert!((b[3][0] - 2.0).abs() < 1e-5 && (b[3][1] - 1.0).abs() < 1e-5);
+        // C1: the handles either side of the joint are collinear and equal in length
+        let (l, r) = ([b[3][0] - b[2][0], b[3][1] - b[2][1]], [b[5][0] - b[4][0], b[5][1] - b[4][1]]);
+        assert!((l[0] - r[0]).abs() < 1e-5 && (l[1] - r[1]).abs() < 1e-5);
+        // C2: the second differences match
+        let (dl, dr) = ([b[3][0] - 2.0 * b[2][0] + b[1][0], b[3][1] - 2.0 * b[2][1] + b[1][1]],
+                        [b[6][0] - 2.0 * b[5][0] + b[4][0], b[6][1] - 2.0 * b[5][1] + b[4][1]]);
+        assert!((dl[0] - dr[0]).abs() < 1e-5 && (dl[1] - dr[1]).abs() < 1e-5);
     }
 
     #[test]

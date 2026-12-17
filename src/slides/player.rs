@@ -4,7 +4,9 @@
 //! ← PageUp ↑ go back one step, Shift + → ← go to the next / previous slide whole
 //! (its last step), Home and End go to the first and last step,
 //! R replays the step, F toggles full screen, Escape leaves full screen or
-//! closes, Q closes. Scrolling scrubs through time, faster when scrolling fast.
+//! closes, Q closes. With a reload callback, Shift + R rebuilds the deck and shows the rebuilt
+//! one in the same window (the event loop keeps running: on macOS, winit closes every window
+//! when it stops); with a watched file or folder too, saving anything in it does the same. Scrolling scrubs through time, faster when scrolling fast.
 //! Over a live 3D view, the mouse and some keys go to it (see `live`; ? shows them).
 //! Cmd (Ctrl) + wheel or a pinch zooms the slide around the cursor (over a live
 //! view: that view's camera, as before), Cmd + = - 0 zoom in, out and back to the
@@ -12,8 +14,10 @@
 //! wheel (Cmd or not) and a pinch zoom its time axis around the cursor, and a drag or
 //! horizontal scrolling pans it. A click on a launch (cudaLaunchKernel, ...) draws arrows to
 //! the GPU work it launched, on a GPU box the arrow from its launch; another click clears it.
+//! On an editable spline, a press near a control point grabs it and a drag moves it (the curve
+//! follows); the points stay where they were left until the deck is rebuilt.
 
-use std::time::Instant;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use pyo3::prelude::*;
 use winit::application::ApplicationHandler;
@@ -36,8 +40,40 @@ use crate::window::{self, Surface};
 const SCRUB_PER_POINT: f64 = 0.004;
 /// A press and release on a trace this close (pixels) is a click, not a drag.
 const CLICK_SLOP: f64 = 4.0;
+/// A press this close (pixels) to an editable spline's control point grabs it.
+const GRAB: f32 = 24.0;
 /// A paused step shows the deck this long before its mark.
 const REST_BEFORE_MARK: f64 = 1e-6;
+/// How often a watched file or folder is checked for changes.
+const WATCH_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Seconds since the epoch at which `path` was last modified (None if it cannot be read); for a
+/// folder, the latest of it and everything in it (a file added or removed changes its folder),
+/// skipping hidden entries (caches, .git), __pycache__ and, at its top, the names in `ignore`
+/// (the deck's own exports). As llandau.cli.latest_change.
+fn modified(path: &str, ignore: &[String]) -> Option<f64> {
+    fn seconds(metadata: &std::fs::Metadata) -> Option<f64> {
+        let time = metadata.modified().ok()?;
+        Some(time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64())
+    }
+    fn walk(path: &std::path::Path, ignore: &[String], top: bool) -> Option<f64> {
+        let metadata = std::fs::metadata(path).ok()?;
+        let mut latest = seconds(&metadata)?;
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path).ok()?.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || name == "__pycache__" || (top && ignore.contains(&name)) {
+                    continue;
+                }
+                if let Some(time) = walk(&entry.path(), ignore, false) {
+                    latest = latest.max(time);
+                }
+            }
+        }
+        Some(latest)
+    }
+    walk(std::path::Path::new(path), ignore, true)
+}
 
 pub struct Options {
     pub title: String,
@@ -47,12 +83,19 @@ pub struct Options {
     pub start: usize,
     /// draw the end of the start step into this PNG file and close
     pub screenshot: Option<String>,
+    /// reload(step) -> (deck, start) or None: a rebuilt deck (a Slides) and the step to show in
+    /// it, for the deck at `step`; None keeps the current deck (Shift + R, or `watch`)
+    pub reload: Option<Py<PyAny>>,
+    /// a file or folder, the time (seconds since the epoch) it was last modified as the deck
+    /// was built (see `modified`) and the names at its top not to watch: a later modification
+    /// reloads
+    pub watch: Option<(String, f64, Vec<String>)>,
 }
 
 /// Scripted input, for tests: LLANDAU_DRIVE names a file of commands, one per line, run in
 /// order once the window is up: `move X Y` (pixels), `press`, `release`, `rpress`, `rrelease`,
 /// `wheel DY`, `key K` (a character, or right, left, space, home, end, escape), `wait MS`,
-/// `shot PATH` (a PNG of the window now), `quit`.
+/// `shot PATH` (a PNG of the window now), `reload` (as Shift + R), `quit`.
 struct Driver {
     commands: Vec<String>,
     next: usize,
@@ -63,8 +106,8 @@ struct App<'a> {
     py: Python<'a>,
     gpu: &'a Gpu,
     painter: &'a mut Painter,
-    timeline: &'a Timeline,
-    images: &'a [Image],
+    timeline: &'a mut Timeline,
+    images: &'a mut Vec<Image>,
     lives: &'a mut Lives,
     options: Options,
     modifiers: ModifiersState,
@@ -87,14 +130,18 @@ struct App<'a> {
     /// the trace being dragged, and where the press was: released there, it is a click
     trace_drag: Option<usize>,
     trace_press: (f64, f64),
+    /// the editable spline and control point being dragged
+    spline_drag: Option<(usize, usize)>,
+    /// when the watched file is next checked
+    next_check: Instant,
 }
 
 pub fn play(
     py: Python<'_>,
     gpu: &Gpu,
     painter: &mut Painter,
-    timeline: &Timeline,
-    images: &[Image],
+    timeline: &mut Timeline,
+    images: &mut Vec<Image>,
     lives: &mut Lives,
     options: Options,
 ) -> PyResult<()> {
@@ -122,6 +169,8 @@ pub fn play(
             panning: None,
             trace_drag: None,
             trace_press: (0.0, 0.0),
+            spline_drag: None,
+            next_check: Instant::now() + WATCH_INTERVAL,
             driver: std::env::var("LLANDAU_DRIVE").ok().and_then(|path| {
                 let text = std::fs::read_to_string(&path).ok()?;
                 Some(Driver { commands: text.lines().map(String::from).collect(), next: 0, due: Instant::now() })
@@ -324,6 +373,23 @@ impl App<'_> {
         self.step = self.timeline.marks.iter().position(|m| m.time - REST_BEFORE_MARK >= self.time - 1e-9).unwrap_or(self.last_step());
     }
 
+    /// The editable spline's control point nearest the cursor, within GRAB pixels: (spline, point).
+    fn control_under(&self) -> Option<(usize, usize)> {
+        let (frame, size) = (self.timeline.frame, self.size());
+        let cursor = [self.cursor.0 as f32, self.cursor.1 as f32];
+        let mut best: Option<(f32, (usize, usize))> = None;
+        for i in self.timeline.splines_at(self.time) {
+            for (j, &point) in self.timeline.splines[i].control.iter().enumerate() {
+                let [px, py] = self.zoom.pixel_of(frame, size, point);
+                let distance = (px - cursor[0]).hypot(py - cursor[1]);
+                if distance <= GRAB && best.is_none_or(|(d, _)| distance <= d) {
+                    best = Some((distance, (i, j)));
+                }
+            }
+        }
+        best.map(|(_, at)| at)
+    }
+
     /// The trace shown under the cursor (the one being dragged, wherever the cursor is).
     fn trace_under(&self) -> Option<TraceSpan> {
         let [x, y] = self.zoom.point_at(self.timeline.frame, self.size(), self.cursor);
@@ -366,7 +432,13 @@ impl App<'_> {
     }
 
     fn cursor_moved(&mut self, at: (f64, f64)) {
-        if self.trace_drag.is_some() {
+        if let Some((i, j)) = self.spline_drag {
+            self.cursor = at;
+            let point = self.zoom.point_at(self.timeline.frame, self.size(), at);
+            let spline = &mut self.timeline.splines[i];
+            spline.control[j] = spline.clamp(point);
+            self.request_redraw();
+        } else if self.trace_drag.is_some() {
             let dx = at.0 - self.cursor.0;
             self.cursor = at;
             self.trace_view(1.0, dx as f32);
@@ -395,6 +467,8 @@ impl App<'_> {
         let shift = self.modifiers.shift_key();
         if self.lives.button(self.py, self.timeline, self.time, self.size(), pressed, right, shift) {
             self.request_redraw();
+        } else if let Some(at) = self.control_under().filter(|_| pressed && !right) {
+            self.spline_drag = Some(at);
         } else if let Some(span) = self.trace_under().filter(|_| pressed && !right) {
             self.trace_drag = Some(span.trace); // a drag on a trace pans its time axis
             self.trace_press = self.cursor;
@@ -414,6 +488,7 @@ impl App<'_> {
         if !pressed {
             self.panning = None;
             self.trace_drag = None;
+            self.spline_drag = None;
         }
     }
 
@@ -558,6 +633,7 @@ impl App<'_> {
             Some("zoom") => self.zoom_by(number(1) as f32),
             Some("shot") => self.snapshot(words.get(1).copied().unwrap_or("shot.png")),
             Some("quit") => self.closing = true,
+            Some("reload") => self.reload(),
             _ => {}
         }
         self.request_redraw();
@@ -587,6 +663,14 @@ impl App<'_> {
                 }
                 _ => return,
             }
+            return;
+        }
+        if let Key::Character(c) = key
+            && self.options.reload.is_some()
+            && self.modifiers.shift_key()
+            && c.eq_ignore_ascii_case("r")
+        {
+            self.reload();
             return;
         }
         if let Key::Character(c) = key {
@@ -649,6 +733,62 @@ impl App<'_> {
     fn close(&mut self, event_loop: &ActiveEventLoop) {
         self.surface = None;
         event_loop.exit();
+    }
+
+    /// Rebuild the deck (the reload callback) and show the rebuilt one from the step it gives,
+    /// at once: its timeline, images, live views and painter (the GPU state of its images and
+    /// traces) swapped in for the current ones, which the rebuilt Slides object takes away. The
+    /// callback failing (None, or an error, printed) keeps the current deck.
+    fn reload(&mut self) {
+        let Some(callback) = self.options.reload.as_ref().map(|c| c.clone_ref(self.py)) else { return };
+        if let Some((path, built, ignore)) = &mut self.options.watch {
+            *built = modified(path, ignore).unwrap_or(*built); // a save during the rebuild reloads again
+        }
+        let result = callback.call1(self.py, (self.step,)).and_then(|answer| {
+            if answer.is_none(self.py) {
+                return Ok(None);
+            }
+            let (deck, start): (Bound<'_, super::Slides>, usize) = answer.extract(self.py)?;
+            let mut deck = deck.borrow_mut();
+            deck.gpu()?;
+            let rebuilt = &mut *deck;
+            self.spline_drag = None; // its spline may be gone
+            std::mem::swap(self.timeline, &mut rebuilt.timeline);
+            std::mem::swap(self.images, &mut rebuilt.images);
+            std::mem::swap(self.lives, &mut rebuilt.lives);
+            std::mem::swap(self.painter, &mut rebuilt.gpu.as_mut().unwrap().1);
+            Ok(Some(start))
+        });
+        match result {
+            Ok(Some(start)) => {
+                self.step = start.min(self.last_step());
+                self.time = self.mark(self.step);
+                self.playing = None;
+                self.paused = None;
+                self.painter.hover = None;
+                self.painter.selected = None;
+                self.lives.zoom = self.zoom;
+            }
+            Ok(None) => {}
+            Err(error) => error.print(self.py),
+        }
+        self.request_redraw();
+    }
+
+    /// With a watched file or folder: reload once it is modified after the deck was built; checked every
+    /// WATCH_INTERVAL, the event loop woken for it.
+    fn watch(&mut self, event_loop: &ActiveEventLoop) {
+        let Some((path, built, ignore)) = self.options.watch.clone() else { return };
+        let now = Instant::now();
+        if now >= self.next_check {
+            if modified(&path, &ignore).is_some_and(|time| time > built) && self.surface.is_some() {
+                self.reload();
+            }
+            self.next_check = Instant::now() + WATCH_INTERVAL;
+        }
+        if self.driver.is_none() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_check));
+        }
     }
 }
 
@@ -714,6 +854,7 @@ impl ApplicationHandler for App<'_> {
             return;
         }
         self.drive(event_loop);
+        self.watch(event_loop);
         // let Ctrl-C in the terminal stop the window
         if let Err(error) = self.py.check_signals() {
             self.error = Some(error);

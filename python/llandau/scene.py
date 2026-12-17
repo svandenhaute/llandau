@@ -128,6 +128,8 @@ class _Builder:
         self.traces = {}
         self.trace_gutters = {}  # whether a trace's processes are labeled
         self.pending_traces = []
+        # editable splines: (arguments of Slides.add_spline but start and end, start)
+        self.pending_splines = []
 
     # --- geometry ---------------------------------------------------------------------
 
@@ -318,6 +320,31 @@ class _Builder:
         for trace, region, start, text_size, gutter, color in self.pending_traces:
             self.slides.add_trace_span(trace, region, start, t, text_size, gutter, color)
         self.pending_traces = []
+        for args, start in self.pending_splines:
+            self.slides.add_spline(*args, start, t)
+        self.pending_splines = []
+
+    def spline(self, scene, control, knots, degree: int, region, color, width, polygon_color, polygon_width, marker,
+               joint):
+        """An editable B-spline (see Deck.spline) until the next mark."""
+        from .mobject import VMobject
+
+        def stroke(c, w):
+            m = VMobject().set_fill(opacity=0).set_stroke(c, w)
+            m.joint_type, m.cap_style = "round", "round"
+            return m.style_array()
+
+        def centered(m):
+            if m is None:
+                return None
+            n = 4 * (len(m.points) // 4)
+            points = m.points[:n, :2] - m.get_center()[:2]
+            return np.ascontiguousarray(points, dtype=np.float32), m.style_array()
+
+        args = (np.ascontiguousarray(control, dtype=np.float32), knots, degree, stroke(color, width),
+                stroke(polygon_color, polygon_width), centered(marker), centered(joint),
+                (region.x0, region.y0, region.x1, region.y1))
+        self.pending_splines.append((args, scene.time))
 
     def trace(self, scene, path, region, text_size: float, color):
         """Show the profiler trace in file `path` over `region` until the next mark, its labels
