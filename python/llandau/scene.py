@@ -314,8 +314,8 @@ class _Builder:
 
     def mark(self, t: float, slide: int, notes: str, loop: bool = False, paused: bool = False):
         self.slides.add_mark(t, slide, notes, loop, paused)
-        for viewer, rect, start, enter, camera, opens, play, playing, frame, round_ in self.pending_lives:
-            self.slides.add_live(viewer, rect, start, t, enter, camera, opens, play, playing, frame, round_)
+        for viewer, rect, start, enter, camera, opens, play, playing, frame, round_, clocked in self.pending_lives:
+            self.slides.add_live(viewer, rect, start, t, enter, camera, opens, play, playing, frame, round_, clocked)
         self.pending_lives = []
         for trace, region, start, text_size, gutter, color in self.pending_traces:
             self.slides.add_trace_span(trace, region, start, t, text_size, gutter, color)
@@ -388,7 +388,8 @@ class _Builder:
         self.pending_lives.append((viewer, rect(region), scene.time, enter, camera,
                                    rect(opens) if opens is not None else None, play,
                                    None if view.get("playing") is None else bool(view["playing"]),
-                                   view.get("frame") if view.get("playing") else None, round_))
+                                   view.get("frame") if view.get("playing") or view.get("clocked") else None, round_,
+                                   bool(view.get("clocked"))))
 
 
 class Scene:

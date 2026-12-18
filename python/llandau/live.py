@@ -23,7 +23,11 @@ show / hide (layer names), plots (True: the viewer's plots large under its
 start, a frame per 33 ms (P pauses and resumes it with the slide); load it
 forward then backward to play it back and forth; with frame, it plays from that
 frame at the step's start, also when the step is entered later; without, it
-plays on from where it is; False: it stops, on frame if given). Consecutive
+plays on from where it is; False: it stops, on frame if given), and clocked (True:
+the trajectory's frame follows the step's clock instead, from frame, a frame per 33 ms,
+looping: pausing or scrubbing the slide holds or moves it together with what else
+the step animates, the wheel over the view scrubs the step, and the camera stays
+free; make the step as long as the trajectory and loop it). Consecutive
 steps of the same scene keep everything else, including
 where the presenter turned it. On a slide, fog is 0 unless a view or state sets
 it (the explorer fogs large structures by default).
@@ -65,7 +69,7 @@ SCENES = {}
 # view key -> viewer attribute, in the order applied (frame after scrub_discrete)
 _ATTRIBUTES = {"style": "style", "sidechains": "sidechains", "shading": "shading", "fog": "fog", "occlusion": "occlusion",
                "coloring": "coloring", "scrub_discrete": "scrub_discrete", "frame": "frame", "plots": "show_plots"}
-VIEW_KEYS = set(_ATTRIBUTES) | {"show", "hide", "camera", "playing"}
+VIEW_KEYS = set(_ATTRIBUTES) | {"show", "hide", "camera", "playing", "clocked"}
 
 
 def live_scene(name: str):

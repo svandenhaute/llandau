@@ -89,6 +89,10 @@ pub struct Entry {
     /// with `playing`: the frame it plays from at the step's start; entered later (a looping step going on at
     /// the same phase), the frames due since then are skipped, so it plays as if it had started with the step
     pub frame: Option<usize>,
+    /// Some(first): the trajectory's frame follows the step's clock instead of playing on its own (from `first` at
+    /// the step's start, a frame per PLAY_INTERVAL, looping): scrubbing or pausing the slide moves or holds it with
+    /// what else the step animates, and the wheel over the view scrubs the step; the camera stays the presenter's
+    pub clocked: Option<usize>,
 }
 
 struct Target {
@@ -386,6 +390,15 @@ impl Lives {
                 }
                 state.applied = Some(time);
             }
+            if let Some(first) = self.entries[span].clocked {
+                let mut v = self.viewers[live.viewer].bind(py).borrow_mut();
+                let elapsed = (time - live.span[0]).max(0.0);
+                let due = (elapsed / window::PLAY_INTERVAL.as_secs_f64()).floor() as usize;
+                let frame = (first + due) % v.num_frames().max(1);
+                if v.frame() != frame {
+                    v.set_frame(frame);
+                }
+            }
             let rect = self.pixel_rect(timeline, size, now);
             let pixels = (rect[2].round().max(1.0) as u32, rect[3].round().max(1.0) as u32);
             if !matches!(&self.targets[live.viewer], Some(t) if t.size == pixels) {
@@ -619,8 +632,9 @@ impl Lives {
             return true;
         }
         let Some((_, viewer, _)) = self.under(timeline, time, size, self.cursor) else { return false };
-        if !zoom && self.states[viewer].play.is_some() {
-            return false; // a view playing a recording follows the step's clock: the wheel scrubs that
+        let clocked = timeline.live_at(time).any(|i| timeline.lives[i].viewer == viewer && self.entries[i].clocked.is_some());
+        if !zoom && (self.states[viewer].play.is_some() || clocked) {
+            return false; // a view playing a recording or clocked follows the step's clock: the wheel scrubs that
         }
         let mut v = self.viewers[viewer].bind(py).borrow_mut();
         if zoom {

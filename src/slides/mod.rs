@@ -191,8 +191,9 @@ impl Slides {
     /// that rectangle and a click puts it back. With `playing` True, the trajectory plays
     /// (looping) from the step's start, from `frame` when given (entered later, as if it had
     /// started with the step); False stops it; None leaves it as it was. With `round`, only the
-    /// ellipse inscribed in `rect` is drawn. Not drawn by render().
-    #[pyo3(signature = (viewer, rect, start, end, enter = None, camera = None, opens = None, play = None, playing = None, frame = None, round = false))]
+    /// ellipse inscribed in `rect` is drawn. With `clocked`, the trajectory's frame follows the step's clock instead
+    /// (from `frame`, or 0, a frame per 33 ms, looping); the camera stays free. Not drawn by render().
+    #[pyo3(signature = (viewer, rect, start, end, enter = None, camera = None, opens = None, play = None, playing = None, frame = None, round = false, clocked = false))]
     #[allow(clippy::too_many_arguments)]
     fn add_live(
         &mut self,
@@ -207,6 +208,7 @@ impl Slides {
         playing: Option<bool>,
         frame: Option<usize>,
         round: bool,
+        clocked: bool,
     ) -> usize {
         let viewer = self.lives.viewer_index(viewer);
         self.timeline.lives.push(LiveSpan {
@@ -216,7 +218,9 @@ impl Slides {
             opens: opens.map(|r| [r.0, r.1, r.2, r.3]),
             round,
         });
-        self.lives.entries.push(Entry { enter, camera, play, playing, frame });
+        let clocked = clocked.then(|| frame.unwrap_or(0));
+        let playing = if clocked.is_some() { Some(false) } else { playing };  // the clock moves it, not its playback
+        self.lives.entries.push(Entry { enter, camera, play, playing, frame, clocked });
         self.timeline.lives.len() - 1
     }
 
